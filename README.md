@@ -21,7 +21,7 @@ hmm-cfc-gui
 
 ### Mac 测试版安装
 
-在 GitHub 仓库的 Actions →"build desktop app"里下载 `HMM-CFC-…-macOS-arm64.dmg`（M 系列芯片）或 `x86_64`（Intel）。测试版没有 Apple 签名，第一次打开时请在"应用程序"里**右键点击 HMM-CFC →"打开"**，或者在终端运行 `xattr -cr /Applications/HMM-CFC.app`。
+在 GitHub 仓库的 Actions →"build desktop app"里下载 `HMM-CFC-…-macOS-arm64.dmg`（仅支持 M 系列芯片）。测试版没有 Apple 签名，第一次打开时请在"应用程序"里**右键点击 HMM-CFC →"打开"**，或者在终端运行 `xattr -cr /Applications/HMM-CFC.app`。
 
 ## 方法
 
