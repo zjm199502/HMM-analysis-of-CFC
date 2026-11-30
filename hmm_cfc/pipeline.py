@@ -14,6 +14,7 @@ from .metrics import (animal_metrics, compare_groups, empirical_transitions,
                       occupancy_timecourse)
 from .model import ModelConfig, SelectionResult, decode, fit_hmm, select_n_states, state_names
 from .preprocess import PreprocessConfig, make_sequences
+from .protocol import Window, window_group_stats, window_metrics
 
 
 @dataclass
@@ -22,6 +23,7 @@ class AnalysisConfig:
     model: ModelConfig = field(default_factory=ModelConfig)
     fixed_k: int | None = 4          # number of states; None = choose K without supervision
     timecourse_window_s: float = 60.0
+    windows: list[Window] = field(default_factory=list)  # analysis windows (s, data time)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -47,6 +49,35 @@ class AnalysisResult:
     groups: dict[str, str]
     group_stats: pd.DataFrame
     timecourse: pd.DataFrame
+    window_metrics: pd.DataFrame = field(default_factory=pd.DataFrame)
+    window_stats: pd.DataFrame = field(default_factory=pd.DataFrame)
+
+    def update_windows(self, windows: list[Window] | None = None,
+                       groups: dict[str, str] | None = None) -> None:
+        """Recompute per-window metrics and group stats without refitting the HMM."""
+        if windows is not None:
+            self.config.windows = list(windows)
+        if groups is not None:
+            self.set_groups(groups)
+            return
+        t0 = float(self.binned.index[0])
+        self.window_metrics = window_metrics(self.paths, self.names, self.config.pre.bin_s, t0,
+                                             self.config.windows, self.groups)
+        self.window_stats = window_group_stats(self.window_metrics, self.groups)
+
+    def set_groups(self, groups: dict[str, str]) -> None:
+        """Change the group assignment and recompute all group-dependent outputs."""
+        self.groups = {a: g for a, g in groups.items() if a in self.animals and g}
+        m = self.metrics.drop(columns=["group"], errors="ignore")
+        if self.groups:
+            m.insert(0, "group", [self.groups.get(a, "") for a in m.index])
+            self.group_stats = compare_groups(m.drop(columns=["group"]), self.groups)
+        else:
+            self.group_stats = pd.DataFrame()
+        self.metrics = m
+        self.timecourse = occupancy_timecourse(self.paths, self.n_states, self.config.pre.bin_s,
+                                               self.config.timecourse_window_s, self.groups)
+        self.update_windows()
 
     def state_table(self) -> pd.DataFrame:
         """Emission parameters per state, also back-transformed to motion index units."""
@@ -92,9 +123,11 @@ def run_analysis(df: pd.DataFrame, cfg: AnalysisConfig | None = None,
         if groups else pd.DataFrame()
     tc = occupancy_timecourse(paths, k, bin_s, cfg.timecourse_window_s, groups)
 
-    return AnalysisResult(cfg, animals, binned, feats, X, lengths, selection, model, k, names,
-                          paths, posts, metrics, model.transmat_.copy(),
-                          empirical_transitions(paths, k), groups, group_stats, tc)
+    res = AnalysisResult(cfg, animals, binned, feats, X, lengths, selection, model, k, names,
+                         paths, posts, metrics, model.transmat_.copy(),
+                         empirical_transitions(paths, k), groups, group_stats, tc)
+    res.update_windows()
+    return res
 
 
 def export_results(res: AnalysisResult, out_dir: str | Path, source: str = "",
@@ -136,6 +169,10 @@ def export_results(res: AnalysisResult, out_dir: str | Path, source: str = "",
         state_named.to_excel(xw, sheet_name="State sequence (name)")
         freeze_post.to_excel(xw, sheet_name="P(freezing)")
         res.timecourse.to_excel(xw, sheet_name="Time course", index=False)
+        if not res.window_metrics.empty:
+            res.window_metrics.to_excel(xw, sheet_name="Window metrics", index=False)
+        if not res.window_stats.empty:
+            res.window_stats.to_excel(xw, sheet_name="Window comparison", index=False)
         res.binned.to_excel(xw, sheet_name="Binned motion")
 
     with open(out / "parameters.json", "w", encoding="utf-8") as f:
@@ -154,10 +191,17 @@ def export_results(res: AnalysisResult, out_dir: str | Path, source: str = "",
         }
         if res.selection is not None:
             figs["model_selection"] = plots.plot_model_selection(res.selection.table)
+        if not res.window_metrics.empty:
+            figs["freezing_by_window"] = plots.plot_window_bars(res.window_metrics, names[0],
+                                                                res.window_stats)
         if res.groups:
             figs["occupancy_by_group"] = plots.plot_group_metric(res.metrics, res.groups, names)
             figs["dwell_by_group"] = plots.plot_group_metric(
                 res.metrics, res.groups, names, "mean_dwell_s_", "Mean bout duration (s)")
+            figs["stability_by_group"] = plots.plot_group_metric(
+                res.metrics, res.groups, names, "stability_", "State stability P(stay)")
+        figs["transitions_by_group"] = plots.plot_group_transitions(
+            res.metrics.drop(columns=["group"], errors="ignore"), res.groups or None, names)
         fig_dir = out / "figures"
         fig_dir.mkdir(exist_ok=True)
         for name, fig in figs.items():

@@ -19,13 +19,20 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=7"]
+gui = ["PySide6>=6.5"]
+dev = ["pytest>=7", "PySide6>=6.5"]
 
 [project.scripts]
 hmm-cfc = "hmm_cfc.cli:main"
 
+[project.gui-scripts]
+hmm-cfc-gui = "hmm_cfc.gui.app:main"
+
 [tool.setuptools]
-packages = ["hmm_cfc"]
+packages = ["hmm_cfc", "hmm_cfc.gui"]
+
+[tool.setuptools.package-data]
+hmm_cfc = ["assets/*.png"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

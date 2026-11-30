@@ -182,3 +182,130 @@ def plot_occupancy_timecourse(tc: pd.DataFrame, names: list[str], state: int = 0
     ax.legend(frameon=False)
     ax.spines[["top", "right"]].set_visible(False)
     return fig
+
+
+def plot_animal_detail(t: np.ndarray, y: np.ndarray, names: list[str],
+                       path: np.ndarray | None = None, post: np.ndarray | None = None,
+                       title: str = "") -> Figure:
+    """One animal: binned motion with state shading, plus posterior state probabilities."""
+    k = len(names)
+    cols = state_colors(k)
+    rows = 2 if post is not None else 1
+    fig = Figure(figsize=(9, 2.6 * rows + 0.4), layout="constrained")
+    axes = fig.subplots(rows, 1, sharex=True, squeeze=False)[:, 0]
+    dt = t[1] - t[0] if len(t) > 1 else 1.0
+    ax = axes[0]
+    if path is not None:
+        for s, start, n in _bouts(path):
+            ax.axvspan(t[0] + start * dt, t[0] + (start + n) * dt, color=cols[s], alpha=0.35, lw=0)
+    ax.plot(t, y, color="black", lw=0.8)
+    ax.set_ylabel("Motion index (bin mean)")
+    ax.set_yscale("symlog", linthresh=10)
+    if title:
+        ax.set_title(title, fontsize=10)
+    if post is not None:
+        ax2 = axes[1]
+        ax2.stackplot(t[: len(post)], post.T, colors=cols, labels=names, step="post")
+        ax2.set_ylim(0, 1)
+        ax2.set_ylabel("P(state)")
+        ax2.legend(loc="upper left", bbox_to_anchor=(1.0, 1.0), frameon=False, fontsize=8)
+    for a in axes:
+        a.spines[["top", "right"]].set_visible(False)
+    axes[-1].set_xlabel("Time (s)")
+    return fig
+
+
+def _bouts(path: np.ndarray):
+    """Yield (state, start_index, length) for consecutive runs."""
+    path = np.asarray(path)
+    if len(path) == 0:
+        return
+    change = np.flatnonzero(np.diff(path)) + 1
+    starts = np.r_[0, change]
+    ends = np.r_[change, len(path)]
+    for s, e in zip(starts, ends):
+        yield int(path[s]), int(s), int(e - s)
+
+
+def _sig_label(p: float) -> str:
+    if not np.isfinite(p):
+        return ""
+    return "***" if p < 0.001 else "**" if p < 0.01 else "*" if p < 0.05 else "n.s."
+
+
+def plot_window_bars(wm: pd.DataFrame, state_name: str, stats: pd.DataFrame | None = None,
+                     metric_prefix: str = "occupancy_", ylabel: str | None = None) -> Figure:
+    """Bar chart (mean ± SEM, dots = animals) of one metric per analysis window, by group.
+    Default: fraction of time freezing. Significance marks use the uncorrected Mann-Whitney
+    p value of that window (FDR-corrected values are in the exported table)."""
+    col = f"{metric_prefix}{state_name}"
+    windows = list(dict.fromkeys(wm["window"]))
+    has_group = "group" in wm.columns and wm["group"].astype(str).str.len().gt(0).any()
+    labels = sorted(wm["group"].unique()) if has_group else [""]
+    fig = Figure(figsize=(max(4.0, 1.3 * len(windows) * max(1, len(labels)) / 2 + 2.5), 3.8),
+                 layout="constrained")
+    ax = fig.add_subplot()
+    width = 0.8 / len(labels)
+    rng = np.random.default_rng(0)
+    ymax = 0.0
+    for gi, lab in enumerate(labels):
+        c = GROUP_COLORS[gi % len(GROUP_COLORS)]
+        for wi, w in enumerate(windows):
+            sel = (wm["window"] == w) & ((wm["group"] == lab) if has_group else True)
+            v = wm.loc[sel, col].dropna().to_numpy()
+            if len(v) == 0:
+                continue
+            x = wi + (gi - (len(labels) - 1) / 2) * width
+            sem = v.std(ddof=1) / np.sqrt(len(v)) if len(v) > 1 else 0
+            ax.bar(x, v.mean(), width * 0.9, color=c, alpha=0.4,
+                   label=(lab or "all") if wi == 0 else None)
+            ax.errorbar(x, v.mean(), yerr=sem, color=c, capsize=3, lw=1)
+            ax.scatter(x + rng.uniform(-width * 0.22, width * 0.22, len(v)), v, s=10, color=c,
+                       zorder=3)
+            ymax = max(ymax, float(np.nanmax(v)))
+    if stats is not None and not stats.empty and len(labels) >= 2:
+        for wi, w in enumerate(windows):
+            r = stats[(stats["window"] == w) & (stats["metric"] == col)]
+            if len(r):
+                ax.text(wi, ymax * 1.06, _sig_label(float(r["p"].iloc[0])), ha="center",
+                        fontsize=9)
+    ax.set_ylim(0, ymax * 1.18 if ymax > 0 else 1)
+    ax.set_xticks(range(len(windows)), windows, rotation=20, ha="right")
+    ax.set_ylabel(ylabel or (f"Fraction of time: {state_name}" if metric_prefix == "occupancy_"
+                             else col))
+    if has_group:
+        ax.legend(frameon=False, loc="upper left", bbox_to_anchor=(1.0, 1.0))
+    ax.spines[["top", "right"]].set_visible(False)
+    return fig
+
+
+def plot_group_transitions(metrics: pd.DataFrame, groups: dict[str, str] | None,
+                           names: list[str]) -> Figure:
+    """Mean per-animal transition matrix for each group (diagonal = stability)."""
+    k = len(names)
+    labels = sorted({groups[a] for a in metrics.index if a in groups}) if groups else ["all"]
+    fig = Figure(figsize=(3.3 * len(labels) + 1.0, 3.6), layout="constrained")
+    axes = fig.subplots(1, len(labels), squeeze=False)[0]
+    im = None
+    for ax, lab in zip(axes, labels):
+        idx = [a for a in metrics.index if (groups or {}).get(a, "all") == lab] if groups \
+            else list(metrics.index)
+        M = np.full((k, k), np.nan)
+        for i in range(k):
+            for j in range(k):
+                c = f"stability_{names[i]}" if i == j else f"P({names[i]}->{names[j]})"
+                M[i, j] = metrics.loc[idx, c].mean()
+        im = ax.imshow(M, cmap="Blues", vmin=0, vmax=1)
+        for i in range(k):
+            for j in range(k):
+                v = M[i, j]
+                ax.text(j, i, "–" if np.isnan(v) else f"{v:.2f}", ha="center", va="center",
+                        fontsize=7, color="white" if (np.isfinite(v) and v > 0.6) else "black")
+        short = [n.replace(" activity", "") for n in names]
+        ax.set_xticks(range(k), short, rotation=35, ha="right", fontsize=7)
+        ax.set_yticks(range(k), short, fontsize=7)
+        ax.set_title(f"{lab} (n={len(idx)})", fontsize=9)
+        ax.set_xlabel("To")
+    axes[0].set_ylabel("From")
+    fig.colorbar(im, ax=list(axes), fraction=0.03, pad=0.02, label="P(transition)")
+    return fig

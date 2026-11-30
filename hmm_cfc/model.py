@@ -101,8 +101,11 @@ def fit_hmm(X: np.ndarray, lengths, n_states: int, cfg: ModelConfig) -> FittedMo
     if cfg.n_jobs == 1 or cfg.n_restarts == 1:
         results = [_fit_once(X, lengths, n_states, cfg, sd) for sd in seeds]
     else:
+        import sys
         from joblib import Parallel, delayed
-        results = Parallel(n_jobs=cfg.n_jobs, prefer="processes")(
+        # worker processes are unreliable inside a frozen (PyInstaller) app: use threads there
+        prefer = "threads" if getattr(sys, "frozen", False) else "processes"
+        results = Parallel(n_jobs=cfg.n_jobs, prefer=prefer)(
             delayed(_fit_once)(X, lengths, n_states, cfg, sd) for sd in seeds)
     results = [r for r in results if r is not None]
     if not results:
