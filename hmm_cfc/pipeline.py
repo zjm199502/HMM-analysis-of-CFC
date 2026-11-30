@@ -14,7 +14,61 @@ from .metrics import (animal_metrics, compare_groups, empirical_transitions,
                       occupancy_timecourse)
 from .model import ModelConfig, SelectionResult, decode, fit_hmm, select_n_states, state_names
 from .preprocess import PreprocessConfig, make_sequences
-from .protocol import Window, window_group_stats, window_metrics
+from .protocol import Window, make_key, split_key, window_group_stats, window_metrics
+
+
+def combine_sessions(data) -> pd.DataFrame:
+    """Accept one frames x animals table, or {day name: table} for several experiment days.
+
+    Several days are combined into one wide table whose columns are ``"Day | Animal"`` keys
+    (shorter days are padded with NaN). One HMM is then fitted on every animal of every day,
+    so the states mean the same thing on all days."""
+    if isinstance(data, pd.DataFrame):
+        return data
+    data = {str(k): v for k, v in data.items() if v is not None}
+    if not data:
+        raise ValueError("No data")
+    if len(data) == 1:
+        return next(iter(data.values()))
+    n = max(len(v) for v in data.values())
+    parts = []
+    for sess, df in data.items():
+        d = df.reset_index(drop=True).reindex(range(n))
+        d.columns = [make_key(sess, str(c)) for c in df.columns]
+        parts.append(d)
+    out = pd.concat(parts, axis=1)
+    out.index.name = "frame"
+    return out
+
+
+def expand_groups(groups: dict[str, str] | None, keys) -> dict[str, str]:
+    """Map every key (animal, or "Day | Animal") to a group. ``groups`` may be given per
+    animal ID (applies on every day) or per full key."""
+    groups = groups or {}
+    out = {}
+    for k in keys:
+        g = groups.get(k) or groups.get(split_key(k)[1])
+        if g:
+            out[k] = g
+    return out
+
+
+def _whole_session_stats(metrics: pd.DataFrame, groups: dict[str, str]) -> pd.DataFrame:
+    """Group comparison on whole-recording metrics, separately for each experiment day."""
+    if not groups:
+        return pd.DataFrame()
+    m = metrics.drop(columns=["group"], errors="ignore")
+    sessions = pd.Series([split_key(k)[0] for k in m.index], index=m.index)
+    out = []
+    for sess in dict.fromkeys(sessions):
+        st = compare_groups(m[sessions == sess], groups)
+        if not st.empty:
+            st.insert(0, "session", sess)
+            out.append(st)
+    if not out:
+        return pd.DataFrame()
+    res = pd.concat(out)
+    return res.drop(columns="session") if (res["session"] == "").all() else res
 
 
 @dataclass
@@ -51,6 +105,12 @@ class AnalysisResult:
     timecourse: pd.DataFrame
     window_metrics: pd.DataFrame = field(default_factory=pd.DataFrame)
     window_stats: pd.DataFrame = field(default_factory=pd.DataFrame)
+    animal_groups: dict[str, str] = field(default_factory=dict)  # groups as given (per animal)
+
+    @property
+    def sessions(self) -> list[str]:
+        """Experiment days in the data ([""] for a single recording)."""
+        return list(dict.fromkeys(split_key(k)[0] for k in self.animals))
 
     def update_windows(self, windows: list[Window] | None = None,
                        groups: dict[str, str] | None = None) -> None:
@@ -66,14 +126,14 @@ class AnalysisResult:
         self.window_stats = window_group_stats(self.window_metrics, self.groups)
 
     def set_groups(self, groups: dict[str, str]) -> None:
-        """Change the group assignment and recompute all group-dependent outputs."""
-        self.groups = {a: g for a, g in groups.items() if a in self.animals and g}
+        """Change the group assignment (per animal ID, or per "Day | Animal" key) and
+        recompute all group-dependent outputs."""
+        self.animal_groups = {a: g for a, g in groups.items() if g}
+        self.groups = expand_groups(self.animal_groups, self.animals)
         m = self.metrics.drop(columns=["group"], errors="ignore")
         if self.groups:
             m.insert(0, "group", [self.groups.get(a, "") for a in m.index])
-            self.group_stats = compare_groups(m.drop(columns=["group"]), self.groups)
-        else:
-            self.group_stats = pd.DataFrame()
+        self.group_stats = _whole_session_stats(m, self.groups)
         self.metrics = m
         self.timecourse = occupancy_timecourse(self.paths, self.n_states, self.config.pre.bin_s,
                                                self.config.timecourse_window_s, self.groups)
@@ -95,10 +155,15 @@ class AnalysisResult:
         return df.set_index("state")
 
 
-def run_analysis(df: pd.DataFrame, cfg: AnalysisConfig | None = None,
+def run_analysis(data, cfg: AnalysisConfig | None = None,
                  groups: dict[str, str] | None = None, progress=None) -> AnalysisResult:
-    """Run the full HMM analysis on a frames x animals motion index table."""
+    """Run the full HMM analysis.
+
+    ``data``: a frames x animals motion index table, or ``{day name: table}`` for several
+    experiment days (one HMM is fitted on all of them). ``groups`` maps animal ID -> group.
+    """
     cfg = cfg or AnalysisConfig()
+    df = combine_sessions(data)
     binned, feats, X, lengths, animals = make_sequences(df, cfg.pre)
 
     if cfg.fixed_k:
@@ -114,18 +179,19 @@ def run_analysis(df: pd.DataFrame, cfg: AnalysisConfig | None = None,
     paths = dict(zip(animals, p_list))
     posts = dict(zip(animals, post_list))
 
-    groups = {a: g for a, g in (groups or {}).items() if a in animals}
+    animal_groups = dict(groups or {})
+    groups = expand_groups(animal_groups, animals)
     bin_s = cfg.pre.bin_s
     metrics = animal_metrics(paths, k, names, bin_s)
     if groups:
         metrics.insert(0, "group", [groups.get(a, "") for a in metrics.index])
-    group_stats = compare_groups(metrics.drop(columns=["group"], errors="ignore"), groups) \
-        if groups else pd.DataFrame()
+    group_stats = _whole_session_stats(metrics, groups)
     tc = occupancy_timecourse(paths, k, bin_s, cfg.timecourse_window_s, groups)
 
     res = AnalysisResult(cfg, animals, binned, feats, X, lengths, selection, model, k, names,
                          paths, posts, metrics, model.transmat_.copy(),
                          empirical_transitions(paths, k), groups, group_stats, tc)
+    res.animal_groups = animal_groups
     res.update_windows()
     return res
 
@@ -173,6 +239,13 @@ def export_results(res: AnalysisResult, out_dir: str | Path, source: str = "",
             res.window_metrics.to_excel(xw, sheet_name="Window metrics", index=False)
         if not res.window_stats.empty:
             res.window_stats.to_excel(xw, sheet_name="Window comparison", index=False)
+        if not res.window_metrics.empty and res.window_metrics["kind"].astype(str).str.len().gt(0).any():
+            from .protocol import pool_windows
+            pooled = pool_windows(res.window_metrics)
+            pooled.to_excel(xw, sheet_name="Pooled by type", index=False)
+            pst = window_group_stats(pooled, res.groups)
+            if not pst.empty:
+                pst.to_excel(xw, sheet_name="Pooled comparison", index=False)
         res.binned.to_excel(xw, sheet_name="Binned motion")
 
     with open(out / "parameters.json", "w", encoding="utf-8") as f:
