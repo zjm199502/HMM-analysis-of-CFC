@@ -28,6 +28,8 @@ jobs:
           VERSION=$(python -c "import hmm_cfc; print(hmm_cfc.__version__)")
           pyinstaller --noconfirm --windowed --name "HMM-CFC" \
             --osx-bundle-identifier org.hmmcfc.app \
+            --icon packaging/icon.icns \
+            --add-data "hmm_cfc/assets:hmm_cfc/assets" \
             --collect-submodules hmmlearn \
             --collect-submodules sklearn.utils \
             --hidden-import scipy.special._cdflib \

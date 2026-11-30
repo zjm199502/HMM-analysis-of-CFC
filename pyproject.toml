@@ -31,5 +31,8 @@ hmm-cfc-gui = "hmm_cfc.gui.app:main"
 [tool.setuptools]
 packages = ["hmm_cfc", "hmm_cfc.gui"]
 
+[tool.setuptools.package-data]
+hmm_cfc = ["assets/*.png"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

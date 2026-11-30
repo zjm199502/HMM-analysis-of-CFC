@@ -269,7 +269,7 @@ class MainWindow(QMainWindow):
         act("退出", self.close, QKeySequence.Quit)
         h = self.menuBar().addMenu("帮助")
         a = QAction("关于", self)
-        a.triggered.connect(lambda: QMessageBox.about(
+        a.triggered.connect(lambda: QMessageBox.about(  # icon comes from the app icon
             self, "关于 HMM-CFC",
             f"HMM-CFC {__version__}\n条件恐惧 motion index 的隐马尔可夫模型分析。\n"
             "https://github.com/zjm199502/HMM-analysis-of-CFC"))

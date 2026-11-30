@@ -46,6 +46,11 @@ def main(argv=None) -> int:
     app = QApplication(argv)
     app.setApplicationName("HMM-CFC")
     app.setOrganizationName("HMM-CFC")
+    from pathlib import Path
+    from PySide6.QtGui import QIcon
+    icon = Path(__file__).resolve().parents[1] / "assets" / "icon.png"
+    if icon.exists():
+        app.setWindowIcon(QIcon(str(icon)))
     w = MainWindow()
     w.show()
     for a in argv[1:]:  # open a project or data file passed on the command line

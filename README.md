@@ -1,3 +1,5 @@
+<img src="hmm_cfc/assets/icon.png" width="96" align="right" alt="HMM-CFC logo">
+
 # HMM analysis of CFC
 
 用隐马尔可夫模型（HMM）分析 Med Associates 条件恐惧箱（VideoFreeze）的 motion index 数据。
