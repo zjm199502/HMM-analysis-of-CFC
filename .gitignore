@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+.pytest_cache/
+results/
+*_results/
+# raw experimental data stays out of the repo
+data/
+*.xlsx
+!tests/data/*.xlsx
