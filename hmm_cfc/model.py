@@ -171,6 +171,8 @@ def state_names(means: np.ndarray) -> list[str]:
         return ["Freezing", "Active"]
     if k == 3:
         return ["Freezing", "Low activity", "High activity"]
+    if k == 4:
+        return ["Freezing", "Low activity", "Moderate activity", "High activity"]
     names = ["Freezing"]
     names += [f"Activity {i}" for i in range(1, k - 1)]
     names.append("High activity")

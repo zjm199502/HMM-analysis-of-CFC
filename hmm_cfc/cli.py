@@ -26,7 +26,9 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--transform", choices=["log1p", "sqrt", "none"], default="log1p")
     a.add_argument("--kmin", type=int, default=2)
     a.add_argument("--kmax", type=int, default=8)
-    a.add_argument("--k", type=int, default=None, help="fix the number of states (skip selection)")
+    a.add_argument("--k", type=int, default=4, help="number of states (default 4)")
+    a.add_argument("--auto-k", action="store_true",
+                   help="choose the number of states without supervision (kmin..kmax, --criterion)")
     a.add_argument("--criterion", choices=["bic_elbow", "bic", "aic"], default="bic_elbow")
     a.add_argument("--restarts", type=int, default=10, help="random restarts per K")
     a.add_argument("--seed", type=int, default=0)
@@ -56,7 +58,7 @@ def main(argv=None) -> int:
                              start_s=args.start, end_s=args.end, seed=args.seed),
         model=ModelConfig(k_min=args.kmin, k_max=args.kmax, n_restarts=args.restarts,
                           criterion=args.criterion, seed=args.seed),
-        fixed_k=args.k,
+        fixed_k=None if args.auto_k else args.k,
     )
 
     def progress(k, done, total):
@@ -64,7 +66,7 @@ def main(argv=None) -> int:
             print(f"  fitting K={k} ({done + 1}/{total})", flush=True)
 
     res = run_analysis(df, cfg, groups, progress=progress)
-    print(f"Selected K = {res.n_states}: {', '.join(res.names)}")
+    print(f"{'Selected' if args.auto_k else 'Using'} K = {res.n_states}: {', '.join(res.names)}")
     out = args.out or args.file.with_name(args.file.stem + "_results")
     export_results(res, out, source=str(args.file.name), figures=not args.no_figures)
     print(f"Results written to {out}")

@@ -20,7 +20,7 @@ from .preprocess import PreprocessConfig, make_sequences
 class AnalysisConfig:
     pre: PreprocessConfig = field(default_factory=PreprocessConfig)
     model: ModelConfig = field(default_factory=ModelConfig)
-    fixed_k: int | None = None       # set to skip model selection and use this many states
+    fixed_k: int | None = 4          # number of states; None = choose K without supervision
     timecourse_window_s: float = 60.0
 
     def to_dict(self) -> dict:

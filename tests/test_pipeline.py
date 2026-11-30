@@ -77,7 +77,8 @@ def test_recovers_three_states():
     _, _, X, L, animals = make_sequences(df, PreprocessConfig())
     sel = select_n_states(X, L, ModelConfig(criterion="bic", **FAST))
     assert sel.best.n_states == 3
-    res = run_analysis(df, AnalysisConfig(model=ModelConfig(**FAST)))
+    res = run_analysis(df, AnalysisConfig(model=ModelConfig(**FAST), fixed_k=None))
+    assert res.n_states == 3
     acc = np.mean([np.mean(res.paths[a] == truth[a]) for a in animals])
     assert acc > 0.9
     assert res.names[0] == "Freezing"
@@ -107,11 +108,18 @@ def test_cli_end_to_end(tmp_path):
     f = tmp_path / "data.xlsx"
     df.to_excel(f, header=False, index=False)
     out = tmp_path / "res"
-    rc = main(["analyze", str(f), "-o", str(out), "--random-groups", "2", "--kmax", "4",
-               "--restarts", "2"])
+    rc = main(["analyze", str(f), "-o", str(out), "--random-groups", "2", "--auto-k",
+               "--kmax", "4", "--restarts", "2"])
     assert rc == 0
     sheets = pd.read_excel(out / "hmm_results.xlsx", sheet_name=None)
     for s in ["States", "Per-animal metrics", "Group comparison", "Model selection"]:
         assert s in sheets
     assert (out / "figures" / "state_raster.png").exists()
     assert (out / "parameters.json").exists()
+
+
+def test_default_is_four_states():
+    df, _ = synthetic_motion(4, 60)
+    res = run_analysis(df, AnalysisConfig(model=ModelConfig(n_restarts=2, n_jobs=1)))
+    assert res.n_states == 4 and res.selection is None
+    assert res.names == ["Freezing", "Low activity", "Moderate activity", "High activity"]
