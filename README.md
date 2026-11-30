@@ -4,7 +4,7 @@
 
 用隐马尔可夫模型（HMM）分析 Med Associates 条件恐惧箱（VideoFreeze）的 motion index 数据。
 
-当前进度：**第 1 步分析核心（命令行）** 和 **第 2 步桌面 GUI** 已完成；Mac 测试版安装包由 GitHub Actions 自动构建，Windows 安装包在第 3 步完成。
+当前版本：**1.0.0**。Windows 与 Mac（Apple 芯片）安装包在 [Releases](https://github.com/zjm199502/HMM-analysis-of-CFC/releases) 页面下载。
 
 ## 桌面软件（GUI）
 
@@ -24,9 +24,14 @@ hmm-cfc-gui
 - 修改分组或时间段后，统计结果会立即更新，不需要重新运行分析。
 - 导出：Excel（含各时间段的指标和组间比较）+ PNG/PDF 图。
 
-### Mac 测试版安装
+### 下载安装
 
-在 GitHub 仓库的 Actions →"build desktop app"里下载 `HMM-CFC-…-macOS-arm64.dmg`（仅支持 M 系列芯片）。测试版没有 Apple 签名，第一次打开时请在"应用程序"里**右键点击 HMM-CFC →"打开"**，或者在终端运行 `xattr -cr /Applications/HMM-CFC.app`。
+在 [Releases](https://github.com/zjm199502/HMM-analysis-of-CFC/releases) 页面下载最新版本：
+
+- **Windows 10/11（64 位）**：`HMM-CFC-…-Windows-x64-Setup.exe`，双击后一路"下一步"，无需管理员权限，自动创建开始菜单和桌面快捷方式。若出现"Windows 已保护你的电脑"，点"更多信息 → 仍要运行"。
+- **macOS（M1–M4 芯片）**：`HMM-CFC-…-macOS-arm64.dmg`，打开后把 HMM-CFC 拖到"应用程序"。软件没有 Apple 签名，第一次打开时在"应用程序"里按住 Control 点按 HMM-CFC →"打开"；仍被拦截时到"系统设置 → 隐私与安全性"点"仍要打开"。
+
+发布新版本：修改 `hmm_cfc/__init__.py` 和 `pyproject.toml` 里的版本号，在 `packaging/release_notes/` 写好说明，推送 `vX.Y.Z` 标签，GitHub Actions 会自动构建两个安装包并发布 Release。
 
 ## 方法
 

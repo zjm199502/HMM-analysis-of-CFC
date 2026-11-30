@@ -33,9 +33,21 @@ def selftest() -> int:
 def main(argv=None) -> int:
     multiprocessing.freeze_support()  # needed for parallel fitting in the packaged app
     if "--selftest" in (sys.argv if argv is None else argv):
+        import os
+        log = os.environ.get("HMM_CFC_SELFTEST_LOG")
+        if log:  # windowed builds have no console; write the result to a file instead
+            sys.stdout = sys.stderr = open(log, "w", encoding="utf-8")
         import matplotlib
         matplotlib.use("QtAgg")
-        return selftest()
+        try:
+            return selftest()
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            return 1
+        finally:
+            if log:
+                sys.stdout.flush()
     import matplotlib
     matplotlib.use("QtAgg")
     from PySide6.QtWidgets import QApplication
