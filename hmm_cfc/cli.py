@@ -9,6 +9,7 @@ from .io import load_groups, load_motion_index, random_groups
 from .model import ModelConfig
 from .pipeline import AnalysisConfig, export_results, run_analysis
 from .preprocess import PreprocessConfig
+from .protocol import load_protocol
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -36,6 +37,8 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--groups", type=Path, help="CSV/Excel with columns: animal, group")
     g.add_argument("--random-groups", type=int, metavar="N",
                    help="randomly split animals into N groups (for validation)")
+    a.add_argument("--windows", type=Path,
+                   help="protocol / window table (name, start s, end s): metrics per window")
     a.add_argument("--no-figures", action="store_true")
     return p
 
@@ -59,6 +62,7 @@ def main(argv=None) -> int:
         model=ModelConfig(k_min=args.kmin, k_max=args.kmax, n_restarts=args.restarts,
                           criterion=args.criterion, seed=args.seed),
         fixed_k=None if args.auto_k else args.k,
+        windows=load_protocol(args.windows) if args.windows else [],
     )
 
     def progress(k, done, total):

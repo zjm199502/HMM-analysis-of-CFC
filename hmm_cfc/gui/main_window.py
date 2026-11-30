@@ -1,0 +1,685 @@
+"""Main window of the HMM-CFC desktop application."""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pandas as pd
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDockWidget,
+                               QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
+                               QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
+                               QMessageBox, QProgressBar, QPushButton, QScrollArea, QSpinBox,
+                               QSplitter, QTableWidget, QTableWidgetItem, QTabWidget,
+                               QVBoxLayout, QWidget)
+
+from .. import __version__, plots
+from ..io import load_groups, load_motion_index, random_groups
+from ..model import ModelConfig
+from ..pipeline import AnalysisConfig, export_results
+from ..preprocess import PreprocessConfig, bin_motion
+from ..project import PROJECT_SUFFIX, Project
+from ..protocol import Window
+from .protocol_editor import ProtocolEditor
+from .video import VideoSyncWidget
+from .widgets import DataFrameView, FigurePanel
+from .worker import AnalysisWorker
+
+METRICS = [("时间占比", "occupancy_", "Fraction of time"),
+           ("平均持续时长 (s)", "mean_dwell_s_", "Mean bout duration (s)"),
+           ("Bout 数", "n_bouts_", "Number of bouts"),
+           ("状态稳定性 P(停留)", "stability_", "State stability P(stay)")]
+DATA_FILTER = "Motion index (*.xlsx *.xls *.csv *.txt *.tsv)"
+PROJECT_FILTER = f"HMM-CFC 项目 (*{PROJECT_SUFFIX})"
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.project = Project()
+        self.worker = None
+        self._dirty = False
+        self._needs_rerun = False
+        self.setAcceptDrops(True)
+        self.resize(1400, 900)
+
+        self._build_tabs()
+        self._build_side_panel()
+        self._build_actions()
+        self._refresh_all()
+        self._update_title()
+
+    # ================================================================ layout
+    def _build_tabs(self):
+        self.tabs = QTabWidget()
+        self.protocol = ProtocolEditor()
+        self.raster = FigurePanel("运行分析后显示每只动物的状态时间线")
+        self.emissions = FigurePanel("运行分析后显示各状态的运动量分布")
+
+        # group comparison
+        self.metric_combo = QComboBox()
+        self.metric_combo.addItems([m[0] for m in METRICS])
+        self.state_combo = QComboBox()
+        self.group_fig = FigurePanel("运行分析并设置分组后显示组间比较")
+        self.group_table = DataFrameView()
+        gc = QWidget()
+        gl = QVBoxLayout(gc)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("指标："))
+        row.addWidget(self.metric_combo)
+        row.addWidget(QLabel("状态："))
+        row.addWidget(self.state_combo)
+        row.addStretch()
+        gl.addLayout(row)
+        sp = QSplitter(Qt.Vertical)
+        sp.addWidget(self.group_fig)
+        tw = QWidget()
+        tl = QVBoxLayout(tw)
+        tl.setContentsMargins(0, 0, 0, 0)
+        tl.addWidget(QLabel("统计检验（两组 Mann-Whitney U，多组 Kruskal-Wallis；"
+                            "p_fdr 为各时间段内所有指标的 BH-FDR 校正）"))
+        tl.addWidget(self.group_table)
+        sp.addWidget(tw)
+        sp.setStretchFactor(0, 3)
+        sp.setStretchFactor(1, 1)
+        sp.setSizes([600, 220])
+        gl.addWidget(sp)
+
+        # transitions
+        self.trans_window = QComboBox()
+        self.trans_fig = FigurePanel("运行分析后显示各组的状态转换概率（对角线 = 状态稳定性）")
+        trw = QWidget()
+        trl = QVBoxLayout(trw)
+        r2 = QHBoxLayout()
+        r2.addWidget(QLabel("时间段："))
+        r2.addWidget(self.trans_window)
+        r2.addStretch()
+        trl.addLayout(r2)
+        trl.addWidget(self.trans_fig)
+
+        self.video = VideoSyncWidget()
+        self.table_view = DataFrameView()
+
+        self.tabs.addTab(self.protocol, "Protocol 与时间段")
+        self.tabs.addTab(self.raster, "状态栅格图")
+        self.tabs.addTab(self.emissions, "状态分布")
+        self.tabs.addTab(gc, "组间比较")
+        self.tabs.addTab(trw, "状态转换")
+        self.tabs.addTab(self.video, "视频同步")
+        self.tabs.addTab(self.table_view, "结果表")
+        self.setCentralWidget(self.tabs)
+
+        self.protocol.windows_changed.connect(self._on_windows_changed)
+        self.metric_combo.currentIndexChanged.connect(self._draw_group)
+        self.state_combo.currentIndexChanged.connect(self._draw_group)
+        self.trans_window.currentIndexChanged.connect(self._draw_transitions)
+        self.video.offset.valueChanged.connect(lambda _: self._set_dirty())
+
+    def _build_side_panel(self):
+        panel = QWidget()
+        lay = QVBoxLayout(panel)
+
+        # project / data
+        g0 = QGroupBox("项目与数据")
+        f0 = QFormLayout(g0)
+        self.name_edit = QLineEdit(self.project.name)
+        self.name_edit.textEdited.connect(self._on_name)
+        self.data_label = QLabel("未载入")
+        self.data_label.setWordWrap(True)
+        b_data = QPushButton("导入 motion index…")
+        b_data.clicked.connect(self.import_data_dialog)
+        f0.addRow("项目名称", self.name_edit)
+        f0.addRow("数据", self.data_label)
+        f0.addRow(b_data)
+        lay.addWidget(g0)
+
+        # animals & groups
+        g1 = QGroupBox("动物与分组")
+        v1 = QVBoxLayout(g1)
+        self.animal_table = QTableWidget(0, 2)
+        self.animal_table.setHorizontalHeaderLabels(["动物（勾选 = 纳入分析）", "分组"])
+        self.animal_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.animal_table.verticalHeader().setVisible(False)
+        self.animal_table.setMinimumHeight(220)
+        self.animal_table.itemChanged.connect(self._on_animal_item)
+        v1.addWidget(self.animal_table)
+        r = QHBoxLayout()
+        self.n_groups = QSpinBox()
+        self.n_groups.setRange(2, 6)
+        self.n_groups.setValue(2)
+        b_rand = QPushButton("随机分组")
+        b_rand.setToolTip("把纳入的动物随机分成 N 组（用于验证流程）")
+        b_rand.clicked.connect(self.random_split)
+        b_gfile = QPushButton("导入分组表…")
+        b_gfile.setToolTip("两列表格：动物 ID，分组名")
+        b_gfile.clicked.connect(self.import_groups_dialog)
+        b_gclear = QPushButton("清除")
+        b_gclear.clicked.connect(lambda: self._apply_groups({}))
+        r.addWidget(QLabel("N="))
+        r.addWidget(self.n_groups)
+        r.addWidget(b_rand)
+        r.addWidget(b_gfile)
+        r.addWidget(b_gclear)
+        v1.addLayout(r)
+        lay.addWidget(g1)
+
+        # parameters
+        g2 = QGroupBox("分析参数")
+        f2 = QFormLayout(g2)
+        self.fps = QDoubleSpinBox()
+        self.fps.setRange(1, 1000)
+        self.fps.setValue(30)
+        self.fps.setSuffix(" Hz")
+        self.bin = QDoubleSpinBox()
+        self.bin.setRange(0.1, 60)
+        self.bin.setSingleStep(0.5)
+        self.bin.setValue(1.0)
+        self.bin.setSuffix(" s")
+        self.transform = QComboBox()
+        self.transform.addItems(["log1p", "sqrt", "none"])
+        self.k = QSpinBox()
+        self.k.setRange(2, 10)
+        self.k.setValue(4)
+        self.auto_k = QCheckBox("自动选择 K（无监督）")
+        self.kmin = QSpinBox()
+        self.kmin.setRange(2, 10)
+        self.kmin.setValue(2)
+        self.kmax = QSpinBox()
+        self.kmax.setRange(2, 12)
+        self.kmax.setValue(8)
+        self.criterion = QComboBox()
+        self.criterion.addItems(["bic_elbow", "bic", "aic"])
+        self.restarts = QSpinBox()
+        self.restarts.setRange(1, 100)
+        self.restarts.setValue(10)
+        self.seed = QSpinBox()
+        self.seed.setRange(0, 999999)
+        krow = QHBoxLayout()
+        krow.addWidget(self.k)
+        krow.addWidget(self.auto_k)
+        kr = QHBoxLayout()
+        kr.addWidget(self.kmin)
+        kr.addWidget(QLabel("–"))
+        kr.addWidget(self.kmax)
+        kr.addWidget(self.criterion)
+        f2.addRow("帧率", self.fps)
+        f2.addRow("分箱宽度", self.bin)
+        f2.addRow("变换", self.transform)
+        f2.addRow("状态数 K", krow)
+        self.k_range_label = QLabel("K 范围 / 准则")
+        f2.addRow(self.k_range_label, kr)
+        f2.addRow("随机初始化次数", self.restarts)
+        f2.addRow("随机种子", self.seed)
+        self.auto_k.toggled.connect(self._on_auto_k)
+        self._on_auto_k(False)
+        for w in (self.fps, self.bin, self.k, self.kmin, self.kmax, self.restarts, self.seed):
+            w.valueChanged.connect(self._params_changed)
+        for w in (self.transform, self.criterion):
+            w.currentIndexChanged.connect(self._params_changed)
+        self.auto_k.toggled.connect(self._params_changed)
+        lay.addWidget(g2)
+
+        # run
+        self.run_btn = QPushButton("▶ 运行分析")
+        self.run_btn.setStyleSheet("font-size: 15px; font-weight: bold; padding: 8px;")
+        self.run_btn.clicked.connect(self.run_analysis)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.status = QLabel("")
+        self.status.setWordWrap(True)
+        lay.addWidget(self.run_btn)
+        lay.addWidget(self.progress)
+        lay.addWidget(self.status)
+        lay.addStretch()
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(panel)
+        scroll.setMinimumWidth(380)
+        dock = QDockWidget("设置", self)
+        dock.setWidget(scroll)
+        dock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable)
+        self.addDockWidget(Qt.LeftDockWidgetArea, dock)
+
+    def _build_actions(self):
+        m = self.menuBar().addMenu("文件")
+        tb = self.addToolBar("主工具栏")
+        tb.setMovable(False)
+
+        def act(text, slot, shortcut=None, toolbar=False):
+            a = QAction(text, self)
+            a.triggered.connect(slot)
+            if shortcut:
+                a.setShortcut(shortcut)
+            m.addAction(a)
+            if toolbar:
+                tb.addAction(a)
+            return a
+
+        act("新建项目", self.new_project, QKeySequence.New, True)
+        act("打开项目…", self.open_project_dialog, QKeySequence.Open, True)
+        act("保存项目", self.save_project, QKeySequence.Save, True)
+        act("项目另存为…", self.save_project_as, QKeySequence.SaveAs)
+        m.addSeparator()
+        tb.addSeparator()
+        act("导入 motion index…", self.import_data_dialog, None, True)
+        act("导入 protocol…", self.protocol.load_protocol_dialog, None, True)
+        act("导出结果（Excel + 图）…", self.export_dialog, QKeySequence("Ctrl+E"), True)
+        m.addSeparator()
+        act("退出", self.close, QKeySequence.Quit)
+        h = self.menuBar().addMenu("帮助")
+        a = QAction("关于", self)
+        a.triggered.connect(lambda: QMessageBox.about(
+            self, "关于 HMM-CFC",
+            f"HMM-CFC {__version__}\n条件恐惧 motion index 的隐马尔可夫模型分析。\n"
+            "https://github.com/zjm199502/HMM-analysis-of-CFC"))
+        h.addAction(a)
+
+    # ================================================================ state
+    def _update_title(self):
+        name = self.project.path.name if self.project.path else "未保存"
+        self.setWindowTitle(f"HMM-CFC — {self.project.name} [{name}]{' *' if self._dirty else ''}")
+
+    def _set_dirty(self, dirty=True):
+        self._dirty = dirty
+        self._update_title()
+
+    def _on_name(self, text):
+        self.project.name = text or "Untitled"
+        self._set_dirty()
+
+    def _on_auto_k(self, on):
+        self.k.setEnabled(not on)
+        for w in (self.kmin, self.kmax, self.criterion, self.k_range_label):
+            w.setEnabled(on)
+
+    def _params_changed(self, *_):
+        self._set_dirty()
+        if self.project.result is not None:
+            self._needs_rerun = True
+            self.status.setText("参数已更改，请重新运行分析。")
+
+    def _config_from_widgets(self) -> AnalysisConfig:
+        return AnalysisConfig(
+            pre=PreprocessConfig(fps=self.fps.value(), bin_s=self.bin.value(),
+                                 transform=self.transform.currentText(), seed=self.seed.value()),
+            model=ModelConfig(k_min=self.kmin.value(), k_max=max(self.kmin.value(), self.kmax.value()),
+                              n_restarts=self.restarts.value(),
+                              criterion=self.criterion.currentText(), seed=self.seed.value()),
+            fixed_k=None if self.auto_k.isChecked() else self.k.value(),
+            windows=self._effective_windows(),
+        )
+
+    def _config_to_widgets(self, cfg: AnalysisConfig):
+        widgets = (self.fps, self.bin, self.k, self.kmin, self.kmax, self.restarts, self.seed,
+                   self.transform, self.criterion, self.auto_k)
+        for w in widgets:
+            w.blockSignals(True)
+        self.fps.setValue(cfg.pre.fps)
+        self.bin.setValue(cfg.pre.bin_s)
+        self.transform.setCurrentText(cfg.pre.transform)
+        self.k.setValue(cfg.fixed_k or 4)
+        self.auto_k.setChecked(cfg.fixed_k is None)
+        self.kmin.setValue(cfg.model.k_min)
+        self.kmax.setValue(cfg.model.k_max)
+        self.criterion.setCurrentText(cfg.model.criterion)
+        self.restarts.setValue(cfg.model.n_restarts)
+        self.seed.setValue(cfg.model.seed)
+        for w in widgets:
+            w.blockSignals(False)
+        self._on_auto_k(self.auto_k.isChecked())
+
+    def _effective_windows(self) -> list[Window]:
+        if self.protocol.windows:
+            return [Window(w.name, w.start_s, w.end_s, w.kind) for w in self.protocol.windows]
+        if self.project.data is None:
+            return []
+        t1 = len(self.project.data) / self.fps.value()
+        return [Window("Full session", 0.0, t1)]
+
+    # ================================================================ animals
+    def _fill_animal_table(self):
+        t = self.animal_table
+        t.blockSignals(True)
+        t.setRowCount(0)
+        if self.project.data is not None:
+            for a in self.project.data.columns:
+                r = t.rowCount()
+                t.insertRow(r)
+                it = QTableWidgetItem(str(a))
+                it.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                it.setCheckState(Qt.Checked if a in self.project.included else Qt.Unchecked)
+                t.setItem(r, 0, it)
+                t.setItem(r, 1, QTableWidgetItem(self.project.groups.get(a, "")))
+        t.blockSignals(False)
+
+    def _read_animal_table(self):
+        inc, groups = [], {}
+        for r in range(self.animal_table.rowCount()):
+            a = self.animal_table.item(r, 0).text()
+            if self.animal_table.item(r, 0).checkState() == Qt.Checked:
+                inc.append(a)
+            g = (self.animal_table.item(r, 1).text() if self.animal_table.item(r, 1) else "").strip()
+            if g:
+                groups[a] = g
+        return inc, groups
+
+    def _on_animal_item(self, item):
+        inc, groups = self._read_animal_table()
+        if item.column() == 0:
+            if inc != self.project.included:
+                self.project.included = inc
+                self._params_changed()
+        else:
+            self._apply_groups(groups, refill=False)
+
+    def _apply_groups(self, groups: dict[str, str], refill=True):
+        self.project.groups = dict(groups)
+        if refill:
+            self._fill_animal_table()
+        res = self.project.result
+        if res is not None:
+            res.set_groups(self.project.groups)
+            self._refresh_results()
+        self._set_dirty()
+
+    def random_split(self):
+        if self.project.data is None:
+            return
+        inc = self.project.included or list(self.project.data.columns)
+        self._apply_groups(random_groups(inc, self.n_groups.value(), seed=self.seed.value()))
+        self.status.setText(f"已将 {len(inc)} 只动物随机分成 {self.n_groups.value()} 组"
+                            f"（随机种子 {self.seed.value()}）。")
+
+    def import_groups_dialog(self):
+        f, _ = QFileDialog.getOpenFileName(self, "导入分组表", "", "表格 (*.csv *.xlsx *.xls)")
+        if not f:
+            return
+        try:
+            g = load_groups(f)
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "无法读取分组表", str(e))
+            return
+        known = set(self.project.data.columns) if self.project.data is not None else set()
+        missing = [a for a in g if a not in known]
+        self._apply_groups({a: v for a, v in g.items() if a in known})
+        if missing:
+            QMessageBox.information(self, "提示", "以下动物 ID 在数据中找不到，已忽略：\n"
+                                    + ", ".join(missing[:20]))
+
+    # ================================================================ data
+    def import_data_dialog(self):
+        f, _ = QFileDialog.getOpenFileName(self, "导入 motion index", "", DATA_FILTER)
+        if f:
+            self.import_data(f)
+
+    def import_data(self, path):
+        try:
+            df = load_motion_index(path)
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "无法读取数据", str(e))
+            return
+        p = self.project
+        p.data, p.source_file = df, Path(path).name
+        p.included = list(df.columns)
+        p.groups = {a: g for a, g in p.groups.items() if a in df.columns}
+        p.result = None
+        if p.name in ("", "Untitled"):
+            p.name = Path(path).stem
+            self.name_edit.setText(p.name)
+        self._refresh_all()
+        self._set_dirty()
+        self.status.setText(f"已载入 {df.shape[1]} 只动物 × {df.shape[0]} 帧"
+                            f"（{df.shape[0] / self.fps.value():.0f} 秒）。")
+
+    def _preview_binned(self):
+        if self.project.data is None:
+            return None
+        try:
+            return bin_motion(self.project.data, PreprocessConfig(fps=self.fps.value(),
+                                                                  bin_s=self.bin.value(),
+                                                                  dequantize=False))
+        except ValueError:
+            return None
+
+    # ================================================================ run
+    def run_analysis(self):
+        p = self.project
+        if p.data is None:
+            QMessageBox.information(self, "提示", "请先导入 motion index 数据。")
+            return
+        inc, groups = self._read_animal_table()
+        if len(inc) < 2:
+            QMessageBox.information(self, "提示", "至少需要纳入 2 只动物。")
+            return
+        p.included, p.groups = inc, groups
+        cfg = self._config_from_widgets()
+        self.run_btn.setEnabled(False)
+        self.progress.setValue(0)
+        self.status.setText("正在分析…")
+        self.worker = AnalysisWorker(p.data[inc], cfg, groups, self)
+        self.worker.progress.connect(lambda msg, v: (self.status.setText(msg),
+                                                     self.progress.setValue(v)))
+        self.worker.finished_ok.connect(self._on_result)
+        self.worker.failed.connect(self._on_failed)
+        self.worker.start()
+
+    def _on_result(self, res):
+        self.project.result = res
+        self.project.config = res.config
+        self._needs_rerun = False
+        self.run_btn.setEnabled(True)
+        self.progress.setValue(100)
+        how = "自动选择" if res.selection is not None else "固定"
+        self.status.setText(f"完成：K = {res.n_states}（{how}），{len(res.animals)} 只动物。"
+                            f"状态：{'、'.join(res.names)}")
+        self._refresh_results()
+        self._set_dirty()
+        self.tabs.setCurrentIndex(1)
+
+    def _on_failed(self, msg):
+        self.run_btn.setEnabled(True)
+        self.status.setText("分析失败。")
+        QMessageBox.critical(self, "分析失败", msg[:3000])
+
+    def _on_windows_changed(self):
+        self.project.windows = list(self.protocol.windows)
+        res = self.project.result
+        if res is not None:
+            res.update_windows(self._effective_windows())
+            self._refresh_results()
+        self._set_dirty()
+
+    # ================================================================ drawing
+    def _refresh_all(self):
+        self.data_label.setText(
+            f"{self.project.source_file}\n{self.project.data.shape[1]} 只动物 × "
+            f"{self.project.data.shape[0]} 帧" if self.project.data is not None else "未载入")
+        self._fill_animal_table()
+        binned = self._preview_binned()
+        self.protocol.set_data(binned)
+        self.protocol.set_events(self.project.events)
+        self.protocol.blockSignals(True)
+        self.protocol.set_windows(self.project.windows)
+        self.protocol.blockSignals(False)
+        self.video.videos = dict(self.project.videos)
+        self.video.offset.blockSignals(True)
+        self.video.offset.setValue(self.project.video_offset_s)
+        self.video.offset.blockSignals(False)
+        if binned is not None:
+            self.video.set_data(binned, None, self.fps.value())
+        self._refresh_results()
+
+    def _refresh_results(self):
+        res = self.project.result
+        if res is None:
+            for panel in (self.raster, self.emissions, self.group_fig, self.trans_fig):
+                panel.set_figure(None)
+            self.group_table.set_frame(pd.DataFrame())
+            self.table_view.set_frame(pd.DataFrame())
+            return
+        names = res.names
+        # state combo / window combo
+        for combo, items in ((self.state_combo, names),
+                             (self.trans_window, list(dict.fromkeys(res.window_metrics["window"]))
+                              if not res.window_metrics.empty else [])):
+            cur = combo.currentText()
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItems(items)
+            if cur in items:
+                combo.setCurrentText(cur)
+            combo.blockSignals(False)
+
+        fig = plots.plot_state_raster(res.paths, names, res.config.pre.bin_s, res.groups or None,
+                                      t0=float(res.binned.index[0]))
+        ax = fig.axes[0]
+        for w in res.config.windows:
+            if w.name != "Full session":
+                ax.axvline(w.start_s, color="white", lw=1, ls="--")
+                ax.axvline(w.end_s, color="white", lw=1, ls="--")
+        self.raster.set_figure(fig, min_height=max(300, 22 * len(res.paths) + 80))
+        occ = res.state_table()["overall_occupancy"].to_numpy()
+        self.emissions.set_figure(plots.plot_emissions(res.model, res.X, names, occ))
+        self._draw_group()
+        self._draw_transitions()
+        self.table_view.set_frame(res.window_metrics)
+        self.video.set_data(res.binned, res, res.config.pre.fps)
+
+    def _draw_group(self, *_):
+        res = self.project.result
+        if res is None or res.window_metrics.empty:
+            return
+        _, prefix, ylabel = METRICS[self.metric_combo.currentIndex()]
+        state = self.state_combo.currentText() or res.names[0]
+        self.group_fig.set_figure(plots.plot_window_bars(
+            res.window_metrics, state, res.window_stats, prefix, f"{ylabel}: {state}"))
+        st = res.window_stats
+        if not st.empty:
+            st = st[st["metric"] == f"{prefix}{state}"]
+        self.group_table.set_frame(st.reset_index(drop=True) if not st.empty else pd.DataFrame())
+
+    def _draw_transitions(self, *_):
+        res = self.project.result
+        if res is None or res.window_metrics.empty:
+            return
+        w = self.trans_window.currentText()
+        sub = res.window_metrics[res.window_metrics["window"] == w].set_index("animal")
+        self.trans_fig.set_figure(plots.plot_group_transitions(
+            sub.drop(columns=["group", "window", "start_s", "end_s"], errors="ignore"),
+            res.groups or None, res.names))
+
+    # ================================================================ project
+    def _maybe_save(self) -> bool:
+        if not self._dirty:
+            return True
+        r = QMessageBox.question(self, "保存项目", "当前项目有未保存的更改，是否保存？",
+                                 QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel)
+        if r == QMessageBox.Save:
+            return self.save_project()
+        return r == QMessageBox.Discard
+
+    def new_project(self):
+        if not self._maybe_save():
+            return
+        self.project = Project()
+        self.name_edit.setText(self.project.name)
+        self._config_to_widgets(self.project.config)
+        self._refresh_all()
+        self._set_dirty(False)
+        self.status.setText("")
+
+    def open_project_dialog(self):
+        if not self._maybe_save():
+            return
+        f, _ = QFileDialog.getOpenFileName(self, "打开项目", "", PROJECT_FILTER)
+        if f:
+            self.open_project(f)
+
+    def open_project(self, path):
+        try:
+            p = Project.load(path)
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "无法打开项目", str(e))
+            return
+        self.project = p
+        self.name_edit.setText(p.name)
+        self._config_to_widgets(p.config)
+        self._refresh_all()
+        self._set_dirty(False)
+        if p.result is None and p.data is not None and p.included:
+            self.status.setText("项目已打开。保存的结果无法读取或尚未分析，请点击“运行分析”。")
+        else:
+            self.status.setText(f"项目已打开：{Path(path).name}")
+
+    def _collect_project(self):
+        p = self.project
+        p.included, p.groups = self._read_animal_table() if p.data is not None else ([], {})
+        p.events = list(self.protocol.events)
+        p.windows = list(self.protocol.windows)
+        if p.result is None or self._needs_rerun:
+            p.config = self._config_from_widgets()
+        p.videos = dict(self.video.videos)
+        p.video_offset_s = self.video.offset.value()
+
+    def save_project(self) -> bool:
+        if self.project.path is None:
+            return self.save_project_as()
+        self._collect_project()
+        try:
+            self.project.save()
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "保存失败", str(e))
+            return False
+        self._set_dirty(False)
+        self.status.setText(f"已保存：{self.project.path.name}")
+        return True
+
+    def save_project_as(self) -> bool:
+        f, _ = QFileDialog.getSaveFileName(self, "项目另存为",
+                                           f"{self.project.name}{PROJECT_SUFFIX}", PROJECT_FILTER)
+        if not f:
+            return False
+        self.project.path = Path(f)
+        return self.save_project()
+
+    def export_dialog(self):
+        res = self.project.result
+        if res is None:
+            QMessageBox.information(self, "提示", "请先运行分析。")
+            return
+        d = QFileDialog.getExistingDirectory(self, "选择导出文件夹")
+        if not d:
+            return
+        out = Path(d) / f"{self.project.name}_results"
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            export_results(res, out, source=self.project.source_file)
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.status.setText(f"结果已导出到 {out}")
+
+    # ================================================================ events
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        for url in e.mimeData().urls():
+            f = url.toLocalFile()
+            suf = Path(f).suffix.lower()
+            if suf == PROJECT_SUFFIX:
+                if self._maybe_save():
+                    self.open_project(f)
+            elif suf in {".xlsx", ".xls", ".csv", ".txt", ".tsv"}:
+                self.import_data(f)
+            elif suf in {".mp4", ".avi", ".mov", ".wmv", ".mkv", ".m4v"}:
+                self.video.assign_video(self.video.animal.currentText(), f)
+                self.tabs.setCurrentWidget(self.video)
+            break
+
+    def closeEvent(self, e):
+        if self._maybe_save():
+            e.accept()
+        else:
+            e.ignore()

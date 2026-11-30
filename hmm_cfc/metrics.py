@@ -19,7 +19,13 @@ def _runs(path: np.ndarray):
 
 def animal_metrics(paths: dict[str, np.ndarray], n_states: int, names: list[str],
                    bin_s: float) -> pd.DataFrame:
-    """One row per animal: occupancy, mean dwell time, bout count per state, switch rate."""
+    """One row per animal.
+
+    Per state: occupancy, mean dwell time (s), number of bouts, and stability
+    (P(stay) = probability that the next bin is in the same state). Per ordered pair of
+    different states: transition probability ``P(A->B)`` estimated from the decoded path.
+    Plus the overall switch rate. Probabilities are NaN for states the animal never left
+    from (no outgoing bins)."""
     rows = []
     for animal, p in paths.items():
         p = np.asarray(p)
@@ -30,6 +36,18 @@ def animal_metrics(paths: dict[str, np.ndarray], n_states: int, names: list[str]
             row[f"occupancy_{names[k]}"] = float(np.mean(p == k))
             row[f"mean_dwell_s_{names[k]}"] = float(np.mean(lens) * bin_s) if lens else 0.0
             row[f"n_bouts_{names[k]}"] = len(lens)
+        counts = np.zeros((n_states, n_states))
+        if len(p) > 1:
+            np.add.at(counts, (p[:-1], p[1:]), 1)
+        out_n = counts.sum(axis=1)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            probs = counts / out_n[:, None]
+        for i in range(n_states):
+            row[f"stability_{names[i]}"] = float(probs[i, i]) if out_n[i] else np.nan
+        for i in range(n_states):
+            for j in range(n_states):
+                if i != j:
+                    row[f"P({names[i]}->{names[j]})"] = float(probs[i, j]) if out_n[i] else np.nan
         row["transitions_per_min"] = (len(runs) - 1) / (len(p) * bin_s / 60.0)
         rows.append(row)
     return pd.DataFrame(rows).set_index("animal")
