@@ -119,4 +119,12 @@ jobs:
           ls -l assets
           NOTES=packaging/release_notes/${GITHUB_REF_NAME}.md
           [ -f "$NOTES" ] || NOTES=/dev/null
-          gh release create "$GITHUB_REF_NAME" assets/* --title "HMM-CFC ${GITHUB_REF_NAME}" --notes-file "$NOTES"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            # release already drafted/published on github.com: attach the installers to it
+            gh release upload "$GITHUB_REF_NAME" assets/* --clobber
+            if [ -z "$(gh release view "$GITHUB_REF_NAME" --json body --jq .body)" ]; then
+              gh release edit "$GITHUB_REF_NAME" --notes-file "$NOTES"
+            fi
+          else
+            gh release create "$GITHUB_REF_NAME" assets/* --title "HMM-CFC ${GITHUB_REF_NAME}" --notes-file "$NOTES"
+          fi
