@@ -4,7 +4,9 @@ from __future__ import annotations
 from pathlib import Path
 
 import pandas as pd
-from PySide6.QtCore import Qt
+import time
+
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox,
@@ -12,7 +14,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
                                QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
                                QLineEdit, QListWidget, QMainWindow, QMessageBox, QProgressBar,
                                QPushButton, QScrollArea, QSpinBox, QSplitter, QTableWidget,
-                               QTableWidgetItem, QTabWidget, QToolTip, QVBoxLayout, QWidget)
+                               QTableWidgetItem, QTabWidget, QToolTip, QVBoxLayout, QWidget,
+                               QFrame, QSizePolicy)
 
 from .. import __version__, plots
 from ..io import load_groups, load_motion_index, random_groups
@@ -21,6 +24,8 @@ from ..pipeline import AnalysisConfig, export_results
 from ..preprocess import PreprocessConfig, bin_motion
 from ..project import PROJECT_SUFFIX, Project
 from ..protocol import Window, pool_windows, split_key, window_group_stats
+from ..metrics import summarize_comparison
+from . import style
 from .protocol_editor import ProtocolEditor
 from .video import VideoSyncWidget
 from .widgets import DataFrameView, FigurePanel
@@ -46,9 +51,16 @@ class MainWindow(QMainWindow):
         self.setAcceptDrops(True)
         self.resize(1400, 900)
 
+        self._run_token = 0
+        self._run_started = 0.0
+        self.setStyleSheet(style.stylesheet())
+        self._build_status_bar()
         self._build_tabs()
         self._build_side_panel()
         self._build_actions()
+        self._elapsed_timer = QTimer(self)
+        self._elapsed_timer.setInterval(500)
+        self._elapsed_timer.timeout.connect(self._tick_elapsed)
         self._refresh_all()
         self._update_title()
 
@@ -65,6 +77,7 @@ class MainWindow(QMainWindow):
         self.state_combo = QComboBox()
         self.group_fig = FigurePanel("运行分析并设置分组后显示组间比较")
         self.group_table = DataFrameView()
+        self.group_table.verticalHeader().setVisible(False)
         gc = QWidget()
         gl = QVBoxLayout(gc)
         row = QHBoxLayout()
@@ -84,8 +97,15 @@ class MainWindow(QMainWindow):
         tw = QWidget()
         tl = QVBoxLayout(tw)
         tl.setContentsMargins(0, 0, 0, 0)
-        tl.addWidget(QLabel("统计检验（两组 Mann-Whitney U，多组 Kruskal-Wallis；"
-                            "p_fdr 为各时间段内所有指标的 BH-FDR 校正）"))
+        trow = QHBoxLayout()
+        trow.addWidget(QLabel("统计检验（两组 Mann-Whitney U，多组 Kruskal-Wallis；FDR 为各时间段内"
+                              "所有指标的 BH 校正）。黄色 = p < 0.05。"))
+        trow.addStretch()
+        self.detail_check = QCheckBox("显示全部统计列")
+        self.all_metrics_check = QCheckBox("显示所有指标")
+        trow.addWidget(self.all_metrics_check)
+        trow.addWidget(self.detail_check)
+        tl.addLayout(trow)
         tl.addWidget(self.group_table)
         sp.addWidget(tw)
         sp.setStretchFactor(0, 3)
@@ -115,11 +135,19 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(trw, "状态转换")
         self.tabs.addTab(self.video, "视频同步")
         self.tabs.addTab(self.table_view, "结果表")
-        self.setCentralWidget(self.tabs)
+        central = QWidget()
+        cl = QVBoxLayout(central)
+        cl.setContentsMargins(6, 6, 6, 0)
+        cl.addLayout(self._build_step_bar())
+        cl.addWidget(self._build_banner())
+        cl.addWidget(self.tabs, 1)
+        self.setCentralWidget(central)
 
         self.protocol.windows_changed.connect(self._on_windows_changed)
         self.metric_combo.currentIndexChanged.connect(self._draw_group)
         self.pool_check.toggled.connect(self._draw_group)
+        self.detail_check.toggled.connect(self._draw_group)
+        self.all_metrics_check.toggled.connect(self._draw_group)
         self.state_combo.currentIndexChanged.connect(self._draw_group)
         self.trans_window.currentIndexChanged.connect(self._draw_transitions)
         self.video.offset.valueChanged.connect(lambda _: self._set_dirty())
@@ -129,7 +157,8 @@ class MainWindow(QMainWindow):
         lay = QVBoxLayout(panel)
 
         # project / data
-        g0 = QGroupBox("项目与数据")
+        g0 = QGroupBox("① 项目与数据")
+        self.g_data = g0
         f0 = QFormLayout(g0)
         self.name_edit = QLineEdit(self.project.name)
         self.name_edit.textEdited.connect(self._on_name)
@@ -152,7 +181,8 @@ class MainWindow(QMainWindow):
         lay.addWidget(g0)
 
         # animals & groups
-        g1 = QGroupBox("动物与分组")
+        g1 = QGroupBox("③ 动物与分组")
+        self.g_groups = g1
         v1 = QVBoxLayout(g1)
         self.animal_table = QTableWidget(0, 2)
         self.animal_table.setHorizontalHeaderLabels(["动物（勾选 = 纳入分析）", "分组"])
@@ -182,8 +212,22 @@ class MainWindow(QMainWindow):
         lay.addWidget(g1)
 
         # parameters
-        g2 = QGroupBox("分析参数")
-        f2 = QFormLayout(g2)
+        g2 = QGroupBox("④ 参数与运行")
+        self.g_run = g2
+        v2 = QVBoxLayout(g2)
+        f2main = QFormLayout()
+        v2.addLayout(f2main)
+        self.adv_toggle = QPushButton("▸ 高级参数")
+        self.adv_toggle.setCheckable(True)
+        self.adv_toggle.setStyleSheet("text-align: left;")
+        v2.addWidget(self.adv_toggle)
+        self.adv_box = QWidget()
+        f2 = QFormLayout(self.adv_box)
+        f2.setContentsMargins(8, 0, 0, 0)
+        v2.addWidget(self.adv_box)
+        self.adv_box.setVisible(False)
+        self.adv_toggle.toggled.connect(lambda on: (self.adv_box.setVisible(on),
+                                                    self.adv_toggle.setText(("▾" if on else "▸") + " 高级参数")))
         self.fps = QDoubleSpinBox()
         self.fps.setRange(1, 1000)
         self.fps.setValue(30)
@@ -220,10 +264,10 @@ class MainWindow(QMainWindow):
         kr.addWidget(QLabel("–"))
         kr.addWidget(self.kmax)
         kr.addWidget(self.criterion)
+        f2main.addRow("状态数 K", krow)
         f2.addRow("帧率", self.fps)
         f2.addRow("分箱宽度", self.bin)
         f2.addRow("变换", self.transform)
-        f2.addRow("状态数 K", krow)
         self.k_range_label = QLabel("K 范围 / 准则")
         f2.addRow(self.k_range_label, kr)
         f2.addRow("随机初始化次数", self.restarts)
@@ -235,22 +279,29 @@ class MainWindow(QMainWindow):
         for w in (self.transform, self.criterion):
             w.currentIndexChanged.connect(self._params_changed)
         self.auto_k.toggled.connect(self._params_changed)
-        lay.addWidget(g2)
-
         # run
         self.run_btn = QPushButton("▶ 运行分析")
-        self.run_btn.setStyleSheet("font-size: 15px; font-weight: bold; padding: 8px;")
+        self.run_btn.setObjectName("primary")
         self.run_btn.clicked.connect(self.run_analysis)
+        self.cancel_btn = QPushButton("取消")
+        self.cancel_btn.setObjectName("danger")
+        self.cancel_btn.setVisible(False)
+        self.cancel_btn.clicked.connect(self.cancel_analysis)
+        rr = QHBoxLayout()
+        rr.addWidget(self.run_btn, 1)
+        rr.addWidget(self.cancel_btn)
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
-        self.status = QLabel("")
-        self.status.setWordWrap(True)
-        lay.addWidget(self.run_btn)
-        lay.addWidget(self.progress)
-        lay.addWidget(self.status)
+        self.run_info = QLabel("")
+        self.run_info.setStyleSheet("color: #666;")
+        v2.addLayout(rr)
+        v2.addWidget(self.progress)
+        v2.addWidget(self.run_info)
+        lay.addWidget(g2)
         lay.addStretch()
 
         scroll = QScrollArea()
+        self.side_scroll = scroll
         scroll.setWidgetResizable(True)
         scroll.setWidget(panel)
         scroll.setMinimumWidth(380)
@@ -258,6 +309,98 @@ class MainWindow(QMainWindow):
         dock.setWidget(scroll)
         dock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable)
         self.addDockWidget(Qt.LeftDockWidgetArea, dock)
+
+    def _build_status_bar(self):
+        sb = self.statusBar()
+        self.status = QLabel("")
+        self.status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.summary = QLabel("")
+        self.summary.setStyleSheet("color: #666; padding-right: 8px;")
+        sb.addWidget(self.status, 1)
+        sb.addPermanentWidget(self.summary)
+
+    def _build_step_bar(self):
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        self.steps = []
+        labels = ["① 数据", "Protocol 与时间段", "③ 分组", "④ 运行", "⑤ 结果"]
+        for i, text in enumerate(labels):
+            b = QPushButton(text)
+            b.setCursor(Qt.PointingHandCursor)
+            b.clicked.connect(lambda _=False, i=i: self.goto_step(i))
+            self.steps.append(b)
+            row.addWidget(b)
+            if i < len(labels) - 1:
+                arrow = QLabel("→")
+                arrow.setStyleSheet("color: #9AA0AA; font-size: 14px;")
+                row.addWidget(arrow)
+        row.addStretch()
+        return row
+
+    def _build_banner(self):
+        self.banner = QFrame()
+        self.banner.setObjectName("banner_warn")
+        bl = QHBoxLayout(self.banner)
+        bl.setContentsMargins(10, 4, 6, 4)
+        self.banner_text = QLabel("")
+        self.banner_btn = QPushButton("▶ 运行分析")
+        self.banner_btn.clicked.connect(self.run_analysis)
+        bl.addWidget(self.banner_text, 1)
+        bl.addWidget(self.banner_btn)
+        self.banner.setVisible(False)
+        return self.banner
+
+    def goto_step(self, i: int):
+        if i == 0:
+            self.side_scroll.ensureWidgetVisible(self.g_data)
+            if not self.project.has_data:
+                self.import_data_dialog()
+        elif i == 1:
+            self.tabs.setCurrentWidget(self.protocol)
+        elif i == 2:
+            self.side_scroll.ensureWidgetVisible(self.g_groups)
+        elif i == 3:
+            self.side_scroll.ensureWidgetVisible(self.g_run)
+            self.run_btn.setFocus()
+        else:
+            self.tabs.setCurrentWidget(self.raster)
+
+    def _update_guidance(self):
+        """Step bar states, stale-result banner and status-bar summary."""
+        p = self.project
+        res = p.result
+        _, groups = self._read_animal_table() if p.has_data else ([], {})
+        done = [p.has_data,
+                bool(self.protocol.windows or self.protocol.events),
+                bool(groups),
+                res is not None and not self._needs_rerun,
+                res is not None and not self._needs_rerun]
+        current = next((i for i, d in enumerate(done) if not d), None)
+        if current == 1 and p.has_data:   # protocol and groups are optional: don't block on them
+            current = next((i for i in (3,) if not done[i]), None)
+        for i, b in enumerate(self.steps):
+            state = "done" if done[i] else ("current" if i == current else "todo")
+            b.setStyleSheet(style.STEP_STYLE[state])
+            b.setText(b.text().lstrip("✓ ") if not done[i] else
+                      ("✓ " + b.text().lstrip("✓ ")))
+        running = self.worker is not None and self.worker.isRunning() and self.cancel_btn.isVisible()
+        if not p.has_data or running:
+            self.banner.setVisible(False)
+        elif res is None:
+            self.banner.setObjectName("banner_info")
+            self.banner_text.setText("数据已就绪。设置好时间段和分组后，点击“运行分析”。")
+            self.banner.setVisible(True)
+        elif self._needs_rerun:
+            self.banner.setObjectName("banner_warn")
+            self.banner_text.setText("⚠ 参数、纳入的动物或实验日已更改，当前显示的是旧结果，请重新运行分析。")
+            self.banner.setVisible(True)
+        else:
+            self.banner.setVisible(False)
+        self.banner.style().unpolish(self.banner)
+        self.banner.style().polish(self.banner)
+        k = f"K = {res.n_states}" if res is not None else f"K = {self.k.value() if not self.auto_k.isChecked() else '自动'}"
+        self.summary.setText(f"{p.name}  |  {len(p.sessions)} 个实验日  |  "
+                             f"{len(p.included)} 只动物  |  {k}")
 
     def _build_actions(self):
         m = self.menuBar().addMenu("文件")
@@ -301,6 +444,8 @@ class MainWindow(QMainWindow):
     def _set_dirty(self, dirty=True):
         self._dirty = dirty
         self._update_title()
+        if hasattr(self, "banner"):
+            self._update_guidance()
 
     def _on_name(self, text):
         self.project.name = text or "Untitled"
@@ -316,6 +461,7 @@ class MainWindow(QMainWindow):
         if self.project.result is not None:
             self._needs_rerun = True
             self.status.setText("参数已更改，请重新运行分析。")
+        self._update_guidance()
 
     def _config_from_widgets(self) -> AnalysisConfig:
         return AnalysisConfig(
@@ -506,30 +652,77 @@ class MainWindow(QMainWindow):
         p.included, p.groups = inc, groups
         cfg = self._config_from_widgets()
         self.run_btn.setEnabled(False)
+        self.banner_btn.setEnabled(False)
+        self.cancel_btn.setVisible(True)
         self.progress.setValue(0)
         self.status.setText("正在分析…")
+        self._run_token += 1
+        token = self._run_token
+        self._run_started = time.time()
+        self._progress_pct = 0
+        self._elapsed_timer.start()
         self.worker = AnalysisWorker(p.analysis_data(), cfg, groups, self)
-        self.worker.progress.connect(lambda msg, v: (self.status.setText(msg),
-                                                     self.progress.setValue(v)))
-        self.worker.finished_ok.connect(self._on_result)
-        self.worker.failed.connect(self._on_failed)
+        self.worker.progress.connect(lambda msg, v, t=token: self._on_progress(t, msg, v))
+        self.worker.finished_ok.connect(lambda r, t=token: self._on_result(r) if t == self._run_token else None)
+        self.worker.failed.connect(lambda m, t=token: self._on_failed(m) if t == self._run_token else None)
         self.worker.start()
+        self._update_guidance()
+
+    def _on_progress(self, token, msg, v):
+        if token != self._run_token:
+            return
+        self.status.setText(msg)
+        self.progress.setValue(v)
+        self._progress_pct = v
+
+    def _tick_elapsed(self):
+        el = time.time() - self._run_started
+        txt = f"已用时 {el:.0f} s"
+        pct = getattr(self, "_progress_pct", 0)
+        if 5 <= pct < 95 and self.auto_k.isChecked():
+            txt += f"，预计还需约 {el * (100 - pct) / pct:.0f} s"
+        self.run_info.setText(txt)
+
+    def _end_run_ui(self):
+        self._elapsed_timer.stop()
+        self.run_btn.setEnabled(True)
+        self.banner_btn.setEnabled(True)
+        self.cancel_btn.setVisible(False)
+
+    def cancel_analysis(self):
+        """Stop waiting for the running analysis; its result is discarded when it finishes."""
+        self._run_token += 1
+        self._end_run_ui()
+        self.progress.setValue(0)
+        self.run_info.setText("已取消")
+        self.status.setText("分析已取消（后台计算完成后结果会被丢弃）。")
+        self._update_guidance()
+
+    @staticmethod
+    def _animal_count_text(res):
+        sess = res.sessions if hasattr(res, "sessions") else []
+        if len(sess) > 1:
+            from ..protocol import split_key
+            n = len({split_key(a)[1] for a in res.animals})
+            return f"{n} 只动物 × {len(sess)} 个实验日"
+        return f"{len(res.animals)} 只动物"
 
     def _on_result(self, res):
         self.project.result = res
         self.project.config = res.config
         self._needs_rerun = False
-        self.run_btn.setEnabled(True)
+        self._end_run_ui()
+        self.run_info.setText(f"用时 {time.time() - self._run_started:.0f} s")
         self.progress.setValue(100)
         how = "自动选择" if res.selection is not None else "固定"
-        self.status.setText(f"完成：K = {res.n_states}（{how}），{len(res.animals)} 只动物。"
+        self.status.setText(f"完成：K = {res.n_states}（{how}），{self._animal_count_text(res)}。"
                             f"状态：{'、'.join(res.names)}")
         self._refresh_results()
         self._set_dirty()
         self.tabs.setCurrentIndex(1)
 
     def _on_failed(self, msg):
-        self.run_btn.setEnabled(True)
+        self._end_run_ui()
         self.status.setText("分析失败。")
         QMessageBox.critical(self, "分析失败", msg[:3000])
 
@@ -563,6 +756,7 @@ class MainWindow(QMainWindow):
         self._refresh_results()
 
     def _refresh_results(self):
+        self._update_guidance()
         res = self.project.result
         if res is None:
             for panel in (self.raster, self.emissions, self.group_fig, self.trans_fig):
@@ -629,9 +823,12 @@ class MainWindow(QMainWindow):
         self.group_fig.set_figure(fig)
         fig.canvas.mpl_connect("pick_event", self._on_dot_pick)
         st = stats
-        if not st.empty:
+        if not st.empty and not self.all_metrics_check.isChecked():
             st = st[st["metric"] == f"{prefix}{state}"]
-        self.group_table.set_frame(st.reset_index(drop=True) if not st.empty else pd.DataFrame())
+        st = st.reset_index(drop=True) if not st.empty else pd.DataFrame()
+        hl = [i for i, p in enumerate(st["p"])] if False else \
+            ([i for i, p in enumerate(st["p"]) if pd.notna(p) and p < 0.05] if not st.empty else [])
+        self.group_table.set_frame(st if self.detail_check.isChecked() else summarize_comparison(st), hl)
         # transitions window list follows pooling
         cur = self.trans_window.currentText()
         self.trans_window.blockSignals(True)

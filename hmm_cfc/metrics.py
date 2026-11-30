@@ -120,3 +120,36 @@ def compare_groups(metrics: pd.DataFrame, groups: dict[str, str]) -> pd.DataFram
     if not out.empty:
         out["p_fdr"] = stats.false_discovery_control(out["p"].to_numpy(), method="bh")
     return out
+
+
+def stars(p: float) -> str:
+    if p is None or not np.isfinite(p):
+        return ""
+    return "***" if p < 0.001 else "**" if p < 0.01 else "*" if p < 0.05 else "n.s."
+
+
+def summarize_comparison(st: pd.DataFrame) -> pd.DataFrame:
+    """Readable version of a group-comparison table: one 'mean ± SEM (n)' column per group,
+    then p, FDR-corrected p and significance stars. Keeps day/window columns if present."""
+    if st is None or st.empty:
+        return pd.DataFrame()
+    st = st.reset_index() if "metric" not in st.columns else st
+    groups = [c[:-5] for c in st.columns if c.endswith("_mean")]
+    out = pd.DataFrame()
+    if "session" in st.columns and st["session"].astype(str).str.len().gt(0).any():
+        out["实验日"] = st["session"].values
+    if "window" in st.columns:
+        out["时间段"] = st["window"].values
+    out["指标"] = st["metric"].values
+    for g in groups:
+        m, se, n = st[f"{g}_mean"], st.get(f"{g}_sem"), st.get(f"{g}_n")
+        out[f"{g}  均值 ± SEM (n)"] = [
+            f"{a:.3g} ± {b:.2g} ({int(c)})" if pd.notna(a) else ""
+            for a, b, c in zip(m, se if se is not None else [np.nan] * len(m),
+                               n if n is not None else [0] * len(m))]
+    out["检验"] = st.get("test", pd.Series([""] * len(st))).values
+    out["p"] = st["p"].values
+    if "p_fdr" in st.columns:
+        out["p (FDR)"] = st["p_fdr"].values
+    out["显著性"] = [stars(p) for p in st["p"]]
+    return out

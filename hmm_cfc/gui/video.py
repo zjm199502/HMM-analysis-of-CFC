@@ -96,7 +96,7 @@ class VideoSyncWidget(QWidget):
         upper.setStretchFactor(1, 1)
 
         # --- timeline
-        self.fig = Figure(figsize=(9, 1.8), layout="constrained")
+        self.fig = Figure(figsize=(9, 1.8), layout="constrained", dpi=96)
         self.ax = self.fig.add_subplot()
         self.canvas = FigureCanvasQTAgg(self.fig)
         self.canvas.setMinimumHeight(150)
