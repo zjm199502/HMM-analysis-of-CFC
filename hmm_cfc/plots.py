@@ -20,6 +20,12 @@ def _cjk_font_fallback():
 
 
 _cjk_font_fallback()
+# One consistent type scale for all figures (screen and export)
+matplotlib.rcParams.update({
+    "font.size": 9, "axes.titlesize": 10, "axes.labelsize": 9, "xtick.labelsize": 8,
+    "ytick.labelsize": 8, "legend.fontsize": 8, "figure.dpi": 96, "savefig.dpi": 200,
+    "lines.linewidth": 1.2, "axes.linewidth": 0.8,
+})
 matplotlib.rcParams["axes.unicode_minus"] = False
 
 GROUP_COLORS = ["#4C78A8", "#E45756", "#54A24B", "#B279A2", "#F58518", "#72B7B2"]

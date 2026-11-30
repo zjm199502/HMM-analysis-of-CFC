@@ -80,7 +80,7 @@ class ProtocolEditor(QWidget):
 
         self.day = QComboBox()
         self.day.setMinimumWidth(160)
-        self.fig = Figure(figsize=(9, 3.2), layout="constrained")
+        self.fig = Figure(figsize=(9, 3.2), layout="constrained", dpi=96)
         gs = self.fig.add_gridspec(2, 1, height_ratios=[1, 5], hspace=0.02)
         self.ax_ev = self.fig.add_subplot(gs[0])
         self.ax = self.fig.add_subplot(gs[1], sharex=self.ax_ev)

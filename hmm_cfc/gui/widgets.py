@@ -9,6 +9,9 @@ from PySide6.QtWidgets import (QLabel, QScrollArea, QTableView, QVBoxLayout, QWi
                                QHeaderView)
 
 
+SCREEN_DPI = 96  # logical DPI for on-screen figures (Qt scales for Retina / HiDPI itself)
+
+
 class FigurePanel(QWidget):
     """Shows one matplotlib Figure with the standard toolbar (zoom, pan, save).
     Tall figures scroll vertically instead of being squashed."""
@@ -39,6 +42,7 @@ class FigurePanel(QWidget):
             self._scroll.setWidget(self._placeholder)
             self._canvas = None
             return
+        fig.set_dpi(SCREEN_DPI)  # same text size on every screen and in every tab
         canvas = FigureCanvasQTAgg(fig)
         canvas.setMinimumHeight(int(min_height))
         canvas.setMinimumWidth(480)
@@ -54,13 +58,18 @@ class FigurePanel(QWidget):
 
 
 class DataFrameModel(QAbstractTableModel):
+    """Table model for a DataFrame. Rows listed in ``highlight`` get a tinted background
+    (used for p < 0.05)."""
+
     def __init__(self, df: pd.DataFrame | None = None, parent=None):
         super().__init__(parent)
         self._df = df if df is not None else pd.DataFrame()
+        self._highlight: set[int] = set()
 
-    def set_frame(self, df: pd.DataFrame):
+    def set_frame(self, df: pd.DataFrame, highlight=None):
         self.beginResetModel()
         self._df = df
+        self._highlight = set(highlight or [])
         self.endResetModel()
 
     def rowCount(self, parent=QModelIndex()):
@@ -70,7 +79,17 @@ class DataFrameModel(QAbstractTableModel):
         return self._df.shape[1]
 
     def data(self, index, role=Qt.DisplayRole):
-        if not index.isValid() or role not in (Qt.DisplayRole, Qt.ToolTipRole):
+        if not index.isValid():
+            return None
+        if role == Qt.BackgroundRole and index.row() in self._highlight:
+            from PySide6.QtGui import QColor
+            return QColor(255, 214, 102, 110)
+        if role == Qt.FontRole and index.row() in self._highlight:
+            from PySide6.QtGui import QFont
+            f = QFont()
+            f.setBold(True)
+            return f
+        if role not in (Qt.DisplayRole, Qt.ToolTipRole):
             return None
         v = self._df.iat[index.row(), index.column()]
         if isinstance(v, float):
@@ -95,5 +114,5 @@ class DataFrameView(QTableView):
         self.setAlternatingRowColors(True)
         self.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
 
-    def set_frame(self, df: pd.DataFrame):
-        self._model.set_frame(df)
+    def set_frame(self, df: pd.DataFrame, highlight=None):
+        self._model.set_frame(df, highlight)
