@@ -6,12 +6,13 @@ from pathlib import Path
 import pandas as pd
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction, QKeySequence
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDockWidget,
-                               QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
-                               QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
-                               QMessageBox, QProgressBar, QPushButton, QScrollArea, QSpinBox,
-                               QSplitter, QTableWidget, QTableWidgetItem, QTabWidget,
-                               QVBoxLayout, QWidget)
+from PySide6.QtGui import QCursor
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox,
+                               QDockWidget, QDoubleSpinBox, QFileDialog, QFormLayout,
+                               QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
+                               QLineEdit, QListWidget, QMainWindow, QMessageBox, QProgressBar,
+                               QPushButton, QScrollArea, QSpinBox, QSplitter, QTableWidget,
+                               QTableWidgetItem, QTabWidget, QToolTip, QVBoxLayout, QWidget)
 
 from .. import __version__, plots
 from ..io import load_groups, load_motion_index, random_groups
@@ -19,7 +20,7 @@ from ..model import ModelConfig
 from ..pipeline import AnalysisConfig, export_results
 from ..preprocess import PreprocessConfig, bin_motion
 from ..project import PROJECT_SUFFIX, Project
-from ..protocol import Window
+from ..protocol import Window, pool_windows, split_key, window_group_stats
 from .protocol_editor import ProtocolEditor
 from .video import VideoSyncWidget
 from .widgets import DataFrameView, FigurePanel
@@ -40,6 +41,8 @@ class MainWindow(QMainWindow):
         self.worker = None
         self._dirty = False
         self._needs_rerun = False
+        self._raster_rows: list[str] = []
+        self._raster_ax = None
         self.setAcceptDrops(True)
         self.resize(1400, 900)
 
@@ -69,8 +72,13 @@ class MainWindow(QMainWindow):
         row.addWidget(self.metric_combo)
         row.addWidget(QLabel("状态："))
         row.addWidget(self.state_combo)
+        self.pool_check = QCheckBox("按类型合并时间段（如所有 Tone 的 pre / during / post 求平均）")
+        row.addWidget(self.pool_check)
         row.addStretch()
         gl.addLayout(row)
+        hint = QLabel("提示：点击图中的点可查看是哪只动物，双击跳到该动物在该时间段的视频。")
+        hint.setStyleSheet("color: #666;")
+        gl.addWidget(hint)
         sp = QSplitter(Qt.Vertical)
         sp.addWidget(self.group_fig)
         tw = QWidget()
@@ -111,6 +119,7 @@ class MainWindow(QMainWindow):
 
         self.protocol.windows_changed.connect(self._on_windows_changed)
         self.metric_combo.currentIndexChanged.connect(self._draw_group)
+        self.pool_check.toggled.connect(self._draw_group)
         self.state_combo.currentIndexChanged.connect(self._draw_group)
         self.trans_window.currentIndexChanged.connect(self._draw_transitions)
         self.video.offset.valueChanged.connect(lambda _: self._set_dirty())
@@ -124,13 +133,22 @@ class MainWindow(QMainWindow):
         f0 = QFormLayout(g0)
         self.name_edit = QLineEdit(self.project.name)
         self.name_edit.textEdited.connect(self._on_name)
-        self.data_label = QLabel("未载入")
-        self.data_label.setWordWrap(True)
-        b_data = QPushButton("导入 motion index…")
+        self.session_list = QListWidget()
+        self.session_list.setMaximumHeight(110)
+        self.session_list.setToolTip("每个实验日一个 motion index 文件（如训练 / 测试 / 消退）。"
+                                     "双击可重命名。同一动物 ID 在不同实验日视为同一只动物。")
+        self.session_list.itemDoubleClicked.connect(self.rename_session)
+        b_data = QPushButton("＋ 添加实验日…")
         b_data.clicked.connect(self.import_data_dialog)
+        b_rm = QPushButton("移除")
+        b_rm.clicked.connect(self.remove_session)
+        brow = QHBoxLayout()
+        brow.addWidget(b_data)
+        brow.addWidget(b_rm)
         f0.addRow("项目名称", self.name_edit)
-        f0.addRow("数据", self.data_label)
-        f0.addRow(b_data)
+        f0.addRow(QLabel("实验日（数据文件）："))
+        f0.addRow(self.session_list)
+        f0.addRow(brow)
         lay.addWidget(g0)
 
         # animals & groups
@@ -262,7 +280,7 @@ class MainWindow(QMainWindow):
         act("项目另存为…", self.save_project_as, QKeySequence.SaveAs)
         m.addSeparator()
         tb.addSeparator()
-        act("导入 motion index…", self.import_data_dialog, None, True)
+        act("添加实验日（motion index）…", self.import_data_dialog, None, True)
         act("导入 protocol…", self.protocol.load_protocol_dialog, None, True)
         act("导出结果（Excel + 图）…", self.export_dialog, QKeySequence("Ctrl+E"), True)
         m.addSeparator()
@@ -330,20 +348,29 @@ class MainWindow(QMainWindow):
         self._on_auto_k(self.auto_k.isChecked())
 
     def _effective_windows(self) -> list[Window]:
-        if self.protocol.windows:
-            return [Window(w.name, w.start_s, w.end_s, w.kind) for w in self.protocol.windows]
-        if self.project.data is None:
+        """Windows to analyse. A day without any window of its own (and no all-day window)
+        gets a "Full session" window so it is never silently left out."""
+        if not self.project.has_data:
             return []
-        t1 = len(self.project.data) / self.fps.value()
-        return [Window("Full session", 0.0, t1)]
+        out = [Window(w.name, w.start_s, w.end_s, w.kind, w.session)
+               for w in self.protocol.windows]
+        if any(w.session == "" for w in out):
+            return out
+        multi = self.project.multi_day
+        for name, d in self.project.sessions.items():
+            sess = name if multi else ""
+            if not any(w.session == sess for w in out):
+                out.append(Window("Full session", 0.0, len(d) / self.fps.value(), "", sess))
+        order = {n: i for i, n in enumerate(self.project.sessions)}
+        return sorted(out, key=lambda w: (order.get(w.session, -1), w.start_s))
 
     # ================================================================ animals
     def _fill_animal_table(self):
         t = self.animal_table
         t.blockSignals(True)
         t.setRowCount(0)
-        if self.project.data is not None:
-            for a in self.project.data.columns:
+        if self.project.has_data:
+            for a in self.project.animals:
                 r = t.rowCount()
                 t.insertRow(r)
                 it = QTableWidgetItem(str(a))
@@ -384,9 +411,9 @@ class MainWindow(QMainWindow):
         self._set_dirty()
 
     def random_split(self):
-        if self.project.data is None:
+        if not self.project.has_data:
             return
-        inc = self.project.included or list(self.project.data.columns)
+        inc = self.project.included or self.project.animals
         self._apply_groups(random_groups(inc, self.n_groups.value(), seed=self.seed.value()))
         self.status.setText(f"已将 {len(inc)} 只动物随机分成 {self.n_groups.value()} 组"
                             f"（随机种子 {self.seed.value()}）。")
@@ -400,7 +427,7 @@ class MainWindow(QMainWindow):
         except Exception as e:  # noqa: BLE001
             QMessageBox.warning(self, "无法读取分组表", str(e))
             return
-        known = set(self.project.data.columns) if self.project.data is not None else set()
+        known = set(self.project.animals)
         missing = [a for a in g if a not in known]
         self._apply_groups({a: v for a, v in g.items() if a in known})
         if missing:
@@ -409,44 +436,68 @@ class MainWindow(QMainWindow):
 
     # ================================================================ data
     def import_data_dialog(self):
-        f, _ = QFileDialog.getOpenFileName(self, "导入 motion index", "", DATA_FILTER)
-        if f:
+        files, _ = QFileDialog.getOpenFileNames(self, "添加实验日（可多选）", "", DATA_FILTER)
+        for f in files:
             self.import_data(f)
 
-    def import_data(self, path):
+    def import_data(self, path, name: str | None = None):
+        """Add one motion index file as an experiment day."""
         try:
             df = load_motion_index(path)
         except Exception as e:  # noqa: BLE001
             QMessageBox.warning(self, "无法读取数据", str(e))
             return
         p = self.project
-        p.data, p.source_file = df, Path(path).name
-        p.included = list(df.columns)
-        p.groups = {a: g for a, g in p.groups.items() if a in df.columns}
-        p.result = None
+        if name is None and p.has_data:
+            name, ok = QInputDialog.getText(self, "实验日名称", f"为 {Path(path).name} 命名：",
+                                            text=f"Day {len(p.sessions) + 1}")
+            if not ok:
+                return
+        sess = p.add_session(df, Path(path).name, name or "Day 1")
         if p.name in ("", "Untitled"):
             p.name = Path(path).stem
             self.name_edit.setText(p.name)
         self._refresh_all()
         self._set_dirty()
-        self.status.setText(f"已载入 {df.shape[1]} 只动物 × {df.shape[0]} 帧"
-                            f"（{df.shape[0] / self.fps.value():.0f} 秒）。")
+        self.status.setText(f"已添加实验日“{sess}”：{df.shape[1]} 只动物 × {df.shape[0]} 帧"
+                            f"（{df.shape[0] / self.fps.value():.0f} 秒）。"
+                            + ("需要重新运行分析。" if len(p.sessions) > 1 else ""))
 
-    def _preview_binned(self):
-        if self.project.data is None:
-            return None
+    def remove_session(self):
+        it = self.session_list.currentItem()
+        if it is None:
+            return
+        name = it.data(Qt.UserRole)
+        if QMessageBox.question(self, "移除实验日", f"从项目中移除“{name}”？") != QMessageBox.Yes:
+            return
+        self.project.remove_session(name)
+        self._refresh_all()
+        self._set_dirty()
+
+    def rename_session(self, item):
+        old = item.data(Qt.UserRole)
+        new, ok = QInputDialog.getText(self, "重命名实验日", "新名称：", text=old)
+        new = new.strip().replace("|", "/")
+        if ok and self.project.rename_session(old, new):
+            self._refresh_all()
+            self._set_dirty()
+
+    def _binned_for(self, df):
         try:
-            return bin_motion(self.project.data, PreprocessConfig(fps=self.fps.value(),
-                                                                  bin_s=self.bin.value(),
-                                                                  dequantize=False))
+            return bin_motion(df, PreprocessConfig(fps=self.fps.value(), bin_s=self.bin.value(),
+                                                   dequantize=False))
         except ValueError:
             return None
+
+    def _preview_binned(self) -> dict:
+        """{day: binned table} for the protocol preview."""
+        return {n: self._binned_for(d) for n, d in self.project.sessions.items()}
 
     # ================================================================ run
     def run_analysis(self):
         p = self.project
-        if p.data is None:
-            QMessageBox.information(self, "提示", "请先导入 motion index 数据。")
+        if not p.has_data:
+            QMessageBox.information(self, "提示", "请先添加至少一个实验日的 motion index 数据。")
             return
         inc, groups = self._read_animal_table()
         if len(inc) < 2:
@@ -457,7 +508,7 @@ class MainWindow(QMainWindow):
         self.run_btn.setEnabled(False)
         self.progress.setValue(0)
         self.status.setText("正在分析…")
-        self.worker = AnalysisWorker(p.data[inc], cfg, groups, self)
+        self.worker = AnalysisWorker(p.analysis_data(), cfg, groups, self)
         self.worker.progress.connect(lambda msg, v: (self.status.setText(msg),
                                                      self.progress.setValue(v)))
         self.worker.finished_ok.connect(self._on_result)
@@ -492,16 +543,17 @@ class MainWindow(QMainWindow):
 
     # ================================================================ drawing
     def _refresh_all(self):
-        self.data_label.setText(
-            f"{self.project.source_file}\n{self.project.data.shape[1]} 只动物 × "
-            f"{self.project.data.shape[0]} 帧" if self.project.data is not None else "未载入")
+        self.session_list.clear()
+        for n, df in self.project.sessions.items():
+            src = self.project.source_files.get(n, "")
+            self.session_list.addItem(f"{n}：{src}（{df.shape[1]} 只，{df.shape[0]} 帧）")
+            self.session_list.item(self.session_list.count() - 1).setData(Qt.UserRole, n)
         self._fill_animal_table()
         binned = self._preview_binned()
         self.protocol.set_data(binned)
         self.protocol.set_events(self.project.events)
-        self.protocol.blockSignals(True)
-        self.protocol.set_windows(self.project.windows)
-        self.protocol.blockSignals(False)
+        self.protocol.set_windows(self.project.windows, emit=False)
+        binned = next(iter(binned.values()), None) if len(binned) == 1 else None
         self.video.videos = dict(self.project.videos)
         self.video.offset.blockSignals(True)
         self.video.offset.setValue(self.project.video_offset_s)
@@ -521,8 +573,7 @@ class MainWindow(QMainWindow):
         names = res.names
         # state combo / window combo
         for combo, items in ((self.state_combo, names),
-                             (self.trans_window, list(dict.fromkeys(res.window_metrics["window"]))
-                              if not res.window_metrics.empty else [])):
+                             (self.trans_window, self._window_labels(self._wm()))):
             cur = combo.currentText()
             combo.blockSignals(True)
             combo.clear()
@@ -534,11 +585,17 @@ class MainWindow(QMainWindow):
         fig = plots.plot_state_raster(res.paths, names, res.config.pre.bin_s, res.groups or None,
                                       t0=float(res.binned.index[0]))
         ax = fig.axes[0]
-        for w in res.config.windows:
-            if w.name != "Full session":
-                ax.axvline(w.start_s, color="white", lw=1, ls="--")
-                ax.axvline(w.end_s, color="white", lw=1, ls="--")
+        if len(res.sessions) == 1:
+            for w in res.config.windows:
+                if w.name != "Full session":
+                    ax.axvline(w.start_s, color="white", lw=1, ls="--")
+                    ax.axvline(w.end_s, color="white", lw=1, ls="--")
+        ax.set_title("Click a row to open that animal and time in the video tab", fontsize=8,
+                     color="#666", loc="left")
+        self._raster_rows = getattr(fig, "raster_rows", [])
+        self._raster_ax = ax
         self.raster.set_figure(fig, min_height=max(300, 22 * len(res.paths) + 80))
+        fig.canvas.mpl_connect("button_press_event", self._on_raster_click)
         occ = res.state_table()["overall_occupancy"].to_numpy()
         self.emissions.set_figure(plots.plot_emissions(res.model, res.X, names, occ))
         self._draw_group()
@@ -546,28 +603,99 @@ class MainWindow(QMainWindow):
         self.table_view.set_frame(res.window_metrics)
         self.video.set_data(res.binned, res, res.config.pre.fps)
 
-    def _draw_group(self, *_):
+    def _wm(self) -> pd.DataFrame:
+        """Window metrics as shown: optionally pooled by window type."""
         res = self.project.result
         if res is None or res.window_metrics.empty:
+            return pd.DataFrame()
+        return pool_windows(res.window_metrics) if self.pool_check.isChecked() else res.window_metrics
+
+    @staticmethod
+    def _window_labels(wm: pd.DataFrame) -> list[str]:
+        if wm.empty:
+            return []
+        pairs = list(dict.fromkeys(zip(wm["session"], wm["window"])))
+        return [f"{s} · {w}" if s else w for s, w in pairs]
+
+    def _draw_group(self, *_):
+        res = self.project.result
+        wm = self._wm()
+        if res is None or wm.empty:
             return
+        stats = window_group_stats(wm, res.groups) if self.pool_check.isChecked() else res.window_stats
         _, prefix, ylabel = METRICS[self.metric_combo.currentIndex()]
         state = self.state_combo.currentText() or res.names[0]
-        self.group_fig.set_figure(plots.plot_window_bars(
-            res.window_metrics, state, res.window_stats, prefix, f"{ylabel}: {state}"))
-        st = res.window_stats
+        fig = plots.plot_window_bars(wm, state, stats, prefix, f"{ylabel}: {state}")
+        self.group_fig.set_figure(fig)
+        fig.canvas.mpl_connect("pick_event", self._on_dot_pick)
+        st = stats
         if not st.empty:
             st = st[st["metric"] == f"{prefix}{state}"]
         self.group_table.set_frame(st.reset_index(drop=True) if not st.empty else pd.DataFrame())
+        # transitions window list follows pooling
+        cur = self.trans_window.currentText()
+        self.trans_window.blockSignals(True)
+        self.trans_window.clear()
+        self.trans_window.addItems(self._window_labels(wm))
+        if cur:
+            self.trans_window.setCurrentText(cur)
+        self.trans_window.blockSignals(False)
+        self._draw_transitions()
 
     def _draw_transitions(self, *_):
         res = self.project.result
-        if res is None or res.window_metrics.empty:
+        wm = self._wm()
+        if res is None or wm.empty:
             return
-        w = self.trans_window.currentText()
-        sub = res.window_metrics[res.window_metrics["window"] == w].set_index("animal")
+        labels = self._window_labels(wm)
+        i = max(0, self.trans_window.currentIndex())
+        if i >= len(labels):
+            return
+        pairs = list(dict.fromkeys(zip(wm["session"], wm["window"])))
+        sess, w = pairs[i]
+        sub = wm[(wm["session"] == sess) & (wm["window"] == w)].set_index("key")
         self.trans_fig.set_figure(plots.plot_group_transitions(
-            sub.drop(columns=["group", "window", "start_s", "end_s"], errors="ignore"),
+            sub.drop(columns=[c for c in ("session", "animal", "group", "window", "kind",
+                                          "start_s", "end_s") if c in sub.columns]),
             res.groups or None, res.names))
+
+    # ================================================================ linking
+    def show_in_video(self, key: str, t: float):
+        """Switch to the video tab with ``key`` selected and the player at data time ``t``."""
+        self.tabs.setCurrentWidget(self.video)
+        if self.video.animal.findText(key) >= 0:
+            self.video.animal.setCurrentText(key)
+        self.video.seek_data_time(t)
+        g = self.project.result.groups.get(key, "") if self.project.result else ""
+        self.status.setText(f"{key}{f'（{g}）' if g else ''}  t = {t:.1f} s"
+                            + ("" if key in self.video.videos else "：该动物还没有载入视频"))
+
+    def _on_raster_click(self, ev):
+        if ev.inaxes is not self._raster_ax or ev.xdata is None or ev.ydata is None \
+                or not self._raster_rows:
+            return
+        row = int(round(ev.ydata))
+        if 0 <= row < len(self._raster_rows):
+            self.show_in_video(self._raster_rows[row], float(ev.xdata))
+
+    def _on_dot_pick(self, ev):
+        art = ev.artist
+        keys = getattr(art, "hmm_keys", None)
+        if not keys or not len(ev.ind):
+            return
+        j = int(ev.ind[0])
+        key, val = keys[j], float(art.hmm_values[j])
+        sess, w = art.hmm_window
+        res = self.project.result
+        g = res.groups.get(key, "") if res else ""
+        text = f"{key}{f'（{g}）' if g else ''}\n{w}: {val:.3g}"
+        QToolTip.showText(QCursor.pos(), text)
+        self.status.setText(text.replace("\n", "  "))
+        if ev.mouseevent.dblclick:
+            wm = self._wm()
+            r = wm[(wm["key"] == key) & (wm["window"] == w) & (wm["session"] == sess)]
+            t = float(r["start_s"].iloc[0]) if len(r) and pd.notna(r["start_s"].iloc[0]) else 0.0
+            self.show_in_video(key, t)
 
     # ================================================================ project
     def _maybe_save(self) -> bool:
@@ -607,14 +735,14 @@ class MainWindow(QMainWindow):
         self._config_to_widgets(p.config)
         self._refresh_all()
         self._set_dirty(False)
-        if p.result is None and p.data is not None and p.included:
+        if p.result is None and p.has_data and p.included:
             self.status.setText("项目已打开。保存的结果无法读取或尚未分析，请点击“运行分析”。")
         else:
             self.status.setText(f"项目已打开：{Path(path).name}")
 
     def _collect_project(self):
         p = self.project
-        p.included, p.groups = self._read_animal_table() if p.data is not None else ([], {})
+        p.included, p.groups = self._read_animal_table() if p.has_data else ([], {})
         p.events = list(self.protocol.events)
         p.windows = list(self.protocol.windows)
         if p.result is None or self._needs_rerun:
@@ -654,7 +782,8 @@ class MainWindow(QMainWindow):
         out = Path(d) / f"{self.project.name}_results"
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            export_results(res, out, source=self.project.source_file)
+            export_results(res, out, source="; ".join(
+                f"{n}: {f}" for n, f in self.project.source_files.items()))
         finally:
             QApplication.restoreOverrideCursor()
         self.status.setText(f"结果已导出到 {out}")
@@ -672,7 +801,9 @@ class MainWindow(QMainWindow):
                 if self._maybe_save():
                     self.open_project(f)
             elif suf in {".xlsx", ".xls", ".csv", ".txt", ".tsv"}:
-                self.import_data(f)
+                for u in e.mimeData().urls():  # several files = several experiment days
+                    if Path(u.toLocalFile()).suffix.lower() in {".xlsx", ".xls", ".csv", ".txt", ".tsv"}:
+                        self.import_data(u.toLocalFile())
             elif suf in {".mp4", ".avi", ".mov", ".wmv", ".mkv", ".m4v"}:
                 self.video.assign_video(self.video.animal.currentText(), f)
                 self.tabs.setCurrentWidget(self.video)

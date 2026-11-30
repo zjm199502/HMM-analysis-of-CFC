@@ -2,11 +2,25 @@
 code is used for exported PNGs and for the GUI canvases."""
 from __future__ import annotations
 
+import matplotlib
 import numpy as np
 import pandas as pd
 from matplotlib.colors import ListedColormap
 from matplotlib.figure import Figure
 from matplotlib import colormaps
+
+# Font fallback so Chinese day / group / window names render on macOS, Windows and Linux:
+# matplotlib only falls back across fonts listed directly in font.family.
+def _cjk_font_fallback():
+    from matplotlib import font_manager
+    installed = {f.name for f in font_manager.fontManager.ttflist}
+    cjk = ["PingFang SC", "Hiragino Sans GB", "Heiti SC", "Microsoft YaHei", "SimHei",
+           "Noto Sans CJK SC", "Source Han Sans SC", "WenQuanYi Micro Hei", "Arial Unicode MS"]
+    matplotlib.rcParams["font.family"] = ["DejaVu Sans"] + [f for f in cjk if f in installed][:2]
+
+
+_cjk_font_fallback()
+matplotlib.rcParams["axes.unicode_minus"] = False
 
 GROUP_COLORS = ["#4C78A8", "#E45756", "#54A24B", "#B279A2", "#F58518", "#72B7B2"]
 
@@ -64,10 +78,13 @@ def plot_traces(binned: pd.DataFrame, animals: list[str] | None = None,
 
 def plot_state_raster(paths: dict[str, np.ndarray], names: list[str], bin_s: float,
                       groups: dict[str, str] | None = None, t0: float = 0.0) -> Figure:
-    """One row per animal, colored by decoded state; rows are sorted by group."""
-    animals = list(paths)
-    if groups:
-        animals.sort(key=lambda a: (groups.get(a, ""), a))
+    """One row per animal (per experiment day for multi-day data), colored by decoded state.
+    Rows are sorted by day, then group, then animal; ``fig.raster_rows`` lists the row keys
+    (used by the GUI to link a click to an animal)."""
+    from .protocol import split_key
+    day_order = {d: i for i, d in enumerate(dict.fromkeys(split_key(a)[0] for a in paths))}
+    animals = sorted(paths, key=lambda a: (day_order[split_key(a)[0]], (groups or {}).get(a, ""),
+                                           split_key(a)[1]))
     L = max(len(p) for p in paths.values())
     M = np.full((len(animals), L), np.nan)
     for i, a in enumerate(animals):
@@ -83,11 +100,13 @@ def plot_state_raster(paths: dict[str, np.ndarray], names: list[str], bin_s: flo
     ax.set_xlabel("Time (s)")
     cb = fig.colorbar(im, ax=ax, ticks=range(k), fraction=0.03, pad=0.01)
     cb.ax.set_yticklabels(names, fontsize=8)
-    if groups:  # draw separators between groups
-        g = [groups.get(a, "") for a in animals]
-        for i in range(1, len(g)):
-            if g[i] != g[i - 1]:
-                ax.axhline(i - 0.5, color="white", lw=2)
+    # separators between days (thick) and groups (thin)
+    for i in range(1, len(animals)):
+        if split_key(animals[i])[0] != split_key(animals[i - 1])[0]:
+            ax.axhline(i - 0.5, color="white", lw=3.5)
+        elif groups and groups.get(animals[i], "") != groups.get(animals[i - 1], ""):
+            ax.axhline(i - 0.5, color="white", lw=1.5)
+    fig.raster_rows = animals
     return fig
 
 
@@ -235,14 +254,21 @@ def _sig_label(p: float) -> str:
 
 def plot_window_bars(wm: pd.DataFrame, state_name: str, stats: pd.DataFrame | None = None,
                      metric_prefix: str = "occupancy_", ylabel: str | None = None) -> Figure:
-    """Bar chart (mean ± SEM, dots = animals) of one metric per analysis window, by group.
-    Default: fraction of time freezing. Significance marks use the uncorrected Mann-Whitney
-    p value of that window (FDR-corrected values are in the exported table)."""
+    """Bar chart (mean ± SEM, dots = animals) of one metric per analysis window (and per
+    experiment day), by group. Default: fraction of time freezing. Significance marks use
+    the uncorrected p value of that window (FDR-corrected values are in the table).
+
+    Each dot collection is pickable and carries ``hmm_keys`` (animal keys, same order as
+    the dots) so the GUI can tell which animal a dot is."""
     col = f"{metric_prefix}{state_name}"
-    windows = list(dict.fromkeys(wm["window"]))
+    if "session" not in wm.columns:
+        wm = wm.assign(session="")
+    cats = list(dict.fromkeys(zip(wm["session"], wm["window"])))
+    multi_day = len({s for s, _ in cats}) > 1
     has_group = "group" in wm.columns and wm["group"].astype(str).str.len().gt(0).any()
     labels = sorted(wm["group"].unique()) if has_group else [""]
-    fig = Figure(figsize=(max(4.0, 1.3 * len(windows) * max(1, len(labels)) / 2 + 2.5), 3.8),
+    labels = [lab for lab in labels if lab] if has_group else labels
+    fig = Figure(figsize=(max(4.0, 1.3 * len(cats) * max(1, len(labels)) / 2 + 2.5), 3.8),
                  layout="constrained")
     ax = fig.add_subplot()
     width = 0.8 / len(labels)
@@ -250,27 +276,40 @@ def plot_window_bars(wm: pd.DataFrame, state_name: str, stats: pd.DataFrame | No
     ymax = 0.0
     for gi, lab in enumerate(labels):
         c = GROUP_COLORS[gi % len(GROUP_COLORS)]
-        for wi, w in enumerate(windows):
-            sel = (wm["window"] == w) & ((wm["group"] == lab) if has_group else True)
-            v = wm.loc[sel, col].dropna().to_numpy()
+        for ci, (sess, w) in enumerate(cats):
+            sel = (wm["session"] == sess) & (wm["window"] == w)
+            if has_group:
+                sel &= wm["group"] == lab
+            d = wm.loc[sel, [col, "key"] if "key" in wm.columns else [col]].dropna(subset=[col])
+            v = d[col].to_numpy()
             if len(v) == 0:
                 continue
-            x = wi + (gi - (len(labels) - 1) / 2) * width
+            x = ci + (gi - (len(labels) - 1) / 2) * width
             sem = v.std(ddof=1) / np.sqrt(len(v)) if len(v) > 1 else 0
             ax.bar(x, v.mean(), width * 0.9, color=c, alpha=0.4,
-                   label=(lab or "all") if wi == 0 else None)
+                   label=(lab or "all") if ci == 0 else None)
             ax.errorbar(x, v.mean(), yerr=sem, color=c, capsize=3, lw=1)
-            ax.scatter(x + rng.uniform(-width * 0.22, width * 0.22, len(v)), v, s=10, color=c,
-                       zorder=3)
+            sc = ax.scatter(x + rng.uniform(-width * 0.22, width * 0.22, len(v)), v, s=14,
+                            color=c, zorder=3, picker=4)
+            sc.hmm_keys = list(d["key"]) if "key" in d.columns else [""] * len(v)
+            sc.hmm_values = v
+            sc.hmm_window = (sess, w)
             ymax = max(ymax, float(np.nanmax(v)))
     if stats is not None and not stats.empty and len(labels) >= 2:
-        for wi, w in enumerate(windows):
-            r = stats[(stats["window"] == w) & (stats["metric"] == col)]
+        st = stats if "session" in stats.columns else stats.assign(session="")
+        for ci, (sess, w) in enumerate(cats):
+            r = st[(st["session"] == sess) & (st["window"] == w) & (st["metric"] == col)]
             if len(r):
-                ax.text(wi, ymax * 1.06, _sig_label(float(r["p"].iloc[0])), ha="center",
+                ax.text(ci, ymax * 1.06, _sig_label(float(r["p"].iloc[0])), ha="center",
                         fontsize=9)
     ax.set_ylim(0, ymax * 1.18 if ymax > 0 else 1)
-    ax.set_xticks(range(len(windows)), windows, rotation=20, ha="right")
+    ticks = [f"{w}\n{s}" if multi_day else w for s, w in cats]
+    ax.set_xticks(range(len(cats)), ticks, rotation=20 if not multi_day else 0,
+                  ha="right" if not multi_day else "center", fontsize=8 if multi_day else 10)
+    if multi_day:  # light separators between days
+        for ci in range(1, len(cats)):
+            if cats[ci][0] != cats[ci - 1][0]:
+                ax.axvline(ci - 0.5, color="#CCCCCC", lw=1)
     ax.set_ylabel(ylabel or (f"Fraction of time: {state_name}" if metric_prefix == "occupancy_"
                              else col))
     if has_group:

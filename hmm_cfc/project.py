@@ -3,10 +3,11 @@ analysis and keep adjusting it.
 
 The file is a zip archive containing:
 
-* ``project.json``  – settings: source file name, analysis parameters, included animals,
-  groups, protocol events, analysis windows, video paths/offset, notes
-* ``data.csv``      – a copy of the motion index table (so the project still opens if the
-  original Excel file moves)
+* ``project.json``  – settings: experiment days (name + source file), analysis parameters,
+  included animals, groups, protocol events, analysis windows, video paths/offset, notes
+* ``data_00.csv``, ``data_01.csv``, … – a copy of each day's motion index table (so the
+  project still opens if the original Excel files move). Old single-file projects
+  (``data.csv``) still open.
 * ``result.pkl``    – the fitted model and decoded states (optional; if it cannot be read,
   e.g. after a library upgrade, the analysis is simply re-run from the saved settings)
 """
@@ -35,8 +36,8 @@ FORMAT_VERSION = 1
 @dataclass
 class Project:
     name: str = "Untitled"
-    source_file: str = ""
-    data: pd.DataFrame | None = None            # frames x animals
+    sessions: dict[str, pd.DataFrame] = field(default_factory=dict)   # day name -> frames x animals
+    source_files: dict[str, str] = field(default_factory=dict)        # day name -> file name
     included: list[str] = field(default_factory=list)
     groups: dict[str, str] = field(default_factory=dict)
     events: list[Window] = field(default_factory=list)
@@ -49,6 +50,66 @@ class Project:
     path: Path | None = None
     created: str = field(default_factory=lambda: datetime.now().isoformat(timespec="seconds"))
 
+    # ------------------------------------------------------------- helpers
+    @property
+    def animals(self) -> list[str]:
+        """All animal IDs over all days, in first-seen order."""
+        out: dict[str, None] = {}
+        for df in self.sessions.values():
+            out.update(dict.fromkeys(str(c) for c in df.columns))
+        return list(out)
+
+    @property
+    def has_data(self) -> bool:
+        return bool(self.sessions)
+
+    @property
+    def multi_day(self) -> bool:
+        return len(self.sessions) > 1
+
+    def analysis_data(self) -> dict[str, pd.DataFrame]:
+        """{day: table restricted to included animals}, ready for ``run_analysis``."""
+        inc = set(self.included or self.animals)
+        out = {}
+        for name, df in self.sessions.items():
+            cols = [c for c in df.columns if str(c) in inc]
+            if cols:
+                out[name] = df[cols]
+        return out
+
+    def add_session(self, df: pd.DataFrame, source: str = "", name: str | None = None) -> str:
+        name = name or f"Day {len(self.sessions) + 1}"
+        base, i = name, 2
+        while name in self.sessions:
+            name = f"{base} ({i})"
+            i += 1
+        new = [str(c) for c in df.columns if str(c) not in self.animals]
+        self.sessions[name] = df
+        self.source_files[name] = source
+        self.included += new
+        self.result = None
+        return name
+
+    def remove_session(self, name: str):
+        self.sessions.pop(name, None)
+        self.source_files.pop(name, None)
+        self.events = [e for e in self.events if e.session != name]
+        self.windows = [w for w in self.windows if w.session != name]
+        alive = set(self.animals)
+        self.included = [a for a in self.included if a in alive]
+        self.result = None
+
+    def rename_session(self, old: str, new: str):
+        if not new or new == old or new in self.sessions:
+            return False
+        self.sessions = {(new if k == old else k): v for k, v in self.sessions.items()}
+        self.source_files = {(new if k == old else k): v for k, v in self.source_files.items()}
+        for x in self.events + self.windows:
+            if x.session == old:
+                x.session = new
+        self.result = None
+        return True
+
     # ------------------------------------------------------------------ io
     def settings(self) -> dict:
         cfg = self.config
@@ -58,7 +119,8 @@ class Project:
             "name": self.name,
             "created": self.created,
             "saved": datetime.now().isoformat(timespec="seconds"),
-            "source_file": self.source_file,
+            "sessions": [{"name": n, "source_file": self.source_files.get(n, ""),
+                          "data": f"data_{i:02d}.csv"} for i, n in enumerate(self.sessions)],
             "included": self.included,
             "groups": self.groups,
             "events": [e.to_dict() for e in self.events],
@@ -79,8 +141,8 @@ class Project:
         tmp = path.with_suffix(path.suffix + ".tmp")
         with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as z:
             z.writestr("project.json", json.dumps(self.settings(), indent=2, ensure_ascii=False))
-            if self.data is not None:
-                z.writestr("data.csv", self.data.to_csv(index=False))
+            for i, df in enumerate(self.sessions.values()):
+                z.writestr(f"data_{i:02d}.csv", df.to_csv(index=False))
             if self.result is not None:
                 z.writestr("result.pkl", pickle.dumps(self.result, protocol=4))
         tmp.replace(path)
@@ -92,14 +154,22 @@ class Project:
         path = Path(path)
         with zipfile.ZipFile(path) as z:
             s = json.loads(z.read("project.json").decode("utf-8"))
-            data = None
-            if "data.csv" in z.namelist():
-                data = pd.read_csv(io.BytesIO(z.read("data.csv")))
-                data.index.name = "frame"
+            sessions, sources = {}, {}
+            names = z.namelist()
+            if "sessions" in s:
+                for sd in s["sessions"]:
+                    if sd["data"] in names:
+                        sessions[sd["name"]] = _read_csv(z.read(sd["data"]))
+                        sources[sd["name"]] = sd.get("source_file", "")
+            elif "data.csv" in names:  # format of the first GUI version: one recording
+                sessions["Day 1"] = _read_csv(z.read("data.csv"))
+                sources["Day 1"] = s.get("source_file", "")
             result = None
             if "result.pkl" in z.namelist():
                 try:
                     result = pickle.loads(z.read("result.pkl"))
+                    if not hasattr(result, "animal_groups"):  # saved by an older version
+                        result.animal_groups = dict(getattr(result, "groups", {}))
                 except Exception:  # noqa: BLE001 - incompatible pickle: re-run instead
                     result = None
         cfg = AnalysisConfig(
@@ -107,16 +177,23 @@ class Project:
             model=ModelConfig(**_known(ModelConfig, s.get("model", {}))),
             fixed_k=s.get("fixed_k", 4),
             timecourse_window_s=s.get("timecourse_window_s", 60.0),
-            windows=[Window(**w) for w in s.get("windows", [])],
+            windows=[Window(**_known(Window, w)) for w in s.get("windows", [])],
         )
-        p = cls(name=s.get("name", path.stem), source_file=s.get("source_file", ""), data=data,
+        p = cls(name=s.get("name", path.stem), sessions=sessions, source_files=sources,
                 included=s.get("included", []), groups=s.get("groups", {}),
-                events=[Window(**e) for e in s.get("events", [])],
-                windows=[Window(**w) for w in s.get("windows", [])], config=cfg,
+                events=[Window(**_known(Window, e)) for e in s.get("events", [])],
+                windows=[Window(**_known(Window, w)) for w in s.get("windows", [])], config=cfg,
                 videos=s.get("videos", {}), video_offset_s=s.get("video_offset_s", 0.0),
                 notes=s.get("notes", ""), result=result, path=path,
                 created=s.get("created", ""))
         return p
+
+
+def _read_csv(raw: bytes) -> pd.DataFrame:
+    df = pd.read_csv(io.BytesIO(raw))
+    df.columns = [str(c) for c in df.columns]
+    df.index.name = "frame"
+    return df
 
 
 def _known(cls, d: dict) -> dict:

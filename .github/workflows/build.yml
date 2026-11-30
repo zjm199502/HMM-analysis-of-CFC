@@ -2,7 +2,7 @@ name: build desktop app
 on:
   workflow_dispatch:
   push:
-    branches: [feature/gui]
+    branches: [feature/gui, feature/multiday]
     tags: ["v*"]
 
 jobs:

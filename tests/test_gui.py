@@ -68,6 +68,79 @@ def test_gui_end_to_end(app, tmp_path):
     p = Project.load(path)
     assert p.result is not None and p.result.n_states == 4
     assert [x.name for x in p.windows][:2] == ["Window 1", "Window 2"]
-    assert p.data.shape == df.shape
+    assert next(iter(p.sessions.values())).shape == df.shape
+    w._dirty = False
+    w.close()
+
+
+def test_gui_multiday_templates_linking(app, tmp_path):
+    from hmm_cfc.gui.main_window import MainWindow
+    from hmm_cfc.protocol import template_windows
+
+    d1, _ = synthetic_motion(6, 120, seed=1)
+    d2, _ = synthetic_motion(6, 100, seed=2)
+    f1, f2 = tmp_path / "day1.xlsx", tmp_path / "day2.csv"
+    d1.to_excel(f1, header=False, index=False)
+    d2.to_csv(f2, header=False, index=False)
+    proto = tmp_path / "protocol.csv"
+    proto.write_text("name,start,end,type\nTone 1,30,50,tone\nShock 1,48,50,shock\n"
+                     "Tone 2,70,90,tone\n")
+
+    w = MainWindow()
+    w.restarts.setValue(2)
+    w.import_data(str(f1), name="Training")
+    w.import_data(str(f2), name="Test")
+    assert list(w.project.sessions) == ["Training", "Test"]
+    assert w.protocol.multi_day
+
+    # protocol + template on the Test day only
+    w.protocol.day.setCurrentText("Test")
+    w.protocol.load_protocol_file(str(proto))
+    assert all(e.session == "Test" for e in w.protocol.events)
+    new = template_windows(w.protocol._visible_events(), "tone", 10, 10,
+                           session=w.protocol.current_day())
+    w.protocol.apply_template(new)
+    w.protocol.add_full_window()                        # applies to every day
+    assert len(w.protocol.windows) == 7
+    w.random_split()
+
+    w.run_analysis()
+    while w.worker.isRunning():
+        pump(app, 0.2)
+    pump(app, 0.5)
+    res = w.project.result
+    assert res.sessions == ["Training", "Test"]
+    wm = res.window_metrics
+    assert set(wm.loc[wm.session == "Training", "window"]) == {"Full session"}
+    assert "Tone 2 during" in set(wm.loc[wm.session == "Test", "window"])
+
+    w.pool_check.setChecked(True)
+    pump(app, 0.3)
+    pooled = w._wm()
+    assert {"pre", "during", "post"} <= set(pooled["window"])
+
+    # linking: raster row -> video tab
+    key = w._raster_rows[0]
+    w.show_in_video(key, 12.0)
+    assert w.tabs.currentWidget() is w.video
+    assert w.video.animal.currentText() == key
+
+    # edge drag: move the first Test window's start
+    idx = next(i for i, x in enumerate(w.protocol.windows) if x.session == "Test")
+    w.protocol._drag = (idx, "start")
+
+    class Ev:
+        xdata, button, inaxes = 18.3, 1, None
+    w.protocol._on_motion(Ev())
+    w.protocol._on_release(Ev())
+    assert w.protocol.windows[idx].start_s == 18.3
+
+    path = tmp_path / "multi.hmmcfc"
+    w.project.path = path
+    assert w.save_project()
+    from hmm_cfc.project import Project
+    p = Project.load(path)
+    assert list(p.sessions) == ["Training", "Test"]
+    assert p.result.sessions == ["Training", "Test"]
     w._dirty = False
     w.close()
