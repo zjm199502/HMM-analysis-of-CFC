@@ -3,6 +3,12 @@ permissions:
   contents: write
 on:
   workflow_dispatch:
+  workflow_call:          # used by auto-release.yml
+    inputs:
+      tag:
+        description: "Release tag to create, e.g. v1.2.3"
+        type: string
+        required: true
   push:
     branches: [release/*]
     tags: ["v*"]
@@ -131,9 +137,11 @@ jobs:
           retention-days: 30
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag
     needs: [macos, windows]
     runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -146,8 +154,8 @@ jobs:
       - name: Build update patch (hmm_cfc package + update.json)
         run: |
           VERSION=$(python -c "import hmm_cfc; print(hmm_cfc.__version__)")
-          if [ "v$VERSION" != "$GITHUB_REF_NAME" ]; then
-            echo "Tag $GITHUB_REF_NAME does not match hmm_cfc.__version__ $VERSION"; exit 1
+          if [ "v$VERSION" != "$TAG" ]; then
+            echo "Tag $TAG does not match hmm_cfc.__version__ $VERSION"; exit 1
           fi
           python packaging/make_patch.py assets
       - name: Publish GitHub release
@@ -155,14 +163,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           ls -l assets
-          NOTES=packaging/release_notes/${GITHUB_REF_NAME}.md
+          NOTES=packaging/release_notes/${TAG}.md
           [ -f "$NOTES" ] || NOTES=/dev/null
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+          if gh release view "$TAG" >/dev/null 2>&1; then
             # release already drafted/published on github.com: attach the installers to it
-            gh release upload "$GITHUB_REF_NAME" assets/* --clobber
-            if [ -z "$(gh release view "$GITHUB_REF_NAME" --json body --jq .body)" ]; then
-              gh release edit "$GITHUB_REF_NAME" --notes-file "$NOTES"
+            gh release upload "$TAG" assets/* --clobber
+            if [ -z "$(gh release view "$TAG" --json body --jq .body)" ]; then
+              gh release edit "$TAG" --notes-file "$NOTES"
             fi
           else
-            gh release create "$GITHUB_REF_NAME" assets/* --title "HMM-CFC ${GITHUB_REF_NAME}" --notes-file "$NOTES"
+            # creates the tag too (at this commit) when it does not exist yet
+            gh release create "$TAG" assets/* --target "$GITHUB_SHA" --title "HMM-CFC ${TAG}" --notes-file "$NOTES"
           fi

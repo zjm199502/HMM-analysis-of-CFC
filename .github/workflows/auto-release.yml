@@ -1,0 +1,35 @@
+name: auto release
+# When a change merged into main raises the version in hmm_cfc/__init__.py, build the
+# installers and the update patch and publish release vX.Y.Z automatically (no manual tag).
+# Installed apps then pick it up through their update check.
+permissions:
+  contents: write
+on:
+  push:
+    branches: [main]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v$(python3 -c "import hmm_cfc; print(hmm_cfc.__version__)")"
+          if gh release view "$TAG" >/dev/null 2>&1 || git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null; then
+            echo "$TAG already released"; echo "tag=" >> "$GITHUB_OUTPUT"
+          else
+            echo "New version $TAG"; echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          fi
+
+  release:
+    needs: check
+    if: needs.check.outputs.tag != ''
+    uses: ./.github/workflows/build.yml
+    with:
+      tag: ${{ needs.check.outputs.tag }}
+    secrets: inherit
