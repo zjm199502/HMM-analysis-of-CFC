@@ -1,0 +1,82 @@
+name: patch on released app
+# Releases are patches only, so every change must run inside the last released installer:
+# install it, apply this tree as an update patch, download the video decoder like a user
+# would, and run the app's self-test.
+permissions:
+  contents: read
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: "Released installer to test against (tag)"
+        default: "v1.2.2"
+
+env:
+  BASE: ${{ inputs.base || 'v1.2.2' }}
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install released app
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$BASE" --pattern "*macOS-arm64.dmg" --dir dl
+          hdiutil attach dl/*.dmg -mountpoint /Volumes/hmmcfc -nobrowse
+          cp -R /Volumes/hmmcfc/HMM-CFC.app "$RUNNER_TEMP/"
+          hdiutil detach /Volumes/hmmcfc
+      - name: Apply this tree as a patch and self-test (with decoder download)
+        env:
+          QT_QPA_PLATFORM: offscreen
+          HMM_CFC_SELFTEST_UMAP: "0"
+          HMM_CFC_SELFTEST_DECODER: "1"
+          HMM_CFC_UPDATES_DIR: ${{ runner.temp }}/updates
+        run: |
+          pip install certifi
+          python packaging/ci_install_patch.py "$HMM_CFC_UPDATES_DIR"
+          V=$(python -c "import hmm_cfc; print(hmm_cfc.__version__)")
+          "$RUNNER_TEMP/HMM-CFC.app/Contents/MacOS/HMM-CFC" --selftest | tee log.txt
+          grep -q "selftest version $V" log.txt
+          grep -q "selftest video ok" log.txt
+          grep -q "selftest gui ok" log.txt
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install released app
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download $env:BASE --pattern "*Windows-x64-Setup.exe" --dir dl
+          $setup = (Get-ChildItem dl\*.exe)[0].FullName
+          $p = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$env:RUNNER_TEMP\app" -PassThru -Wait
+          Get-ChildItem "$env:RUNNER_TEMP\app" | Select-Object -First 5
+      - name: Apply this tree as a patch and self-test (with decoder download)
+        shell: pwsh
+        run: |
+          pip install certifi
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $env:HMM_CFC_SELFTEST_UMAP = "0"
+          $env:HMM_CFC_SELFTEST_DECODER = "1"
+          $env:HMM_CFC_UPDATES_DIR = "$env:RUNNER_TEMP\updates"
+          $env:HMM_CFC_SELFTEST_LOG = "$PWD\log.txt"
+          python packaging/ci_install_patch.py $env:HMM_CFC_UPDATES_DIR
+          $v = python -c "import hmm_cfc; print(hmm_cfc.__version__)"
+          $p = Start-Process -FilePath "$env:RUNNER_TEMP\app\HMM-CFC.exe" -ArgumentList "--selftest" -PassThru
+          if (-not $p.WaitForExit(600000)) { $p.Kill(); Write-Error "selftest timed out"; exit 1 }
+          Get-Content log.txt
+          if ($p.ExitCode -ne 0) { exit $p.ExitCode }
+          foreach ($pat in @("selftest version $v", "selftest video ok", "selftest gui ok")) {
+            if (-not (Select-String -Path log.txt -Pattern $pat -SimpleMatch -Quiet)) { Write-Error "missing: $pat"; exit 1 }
+          }

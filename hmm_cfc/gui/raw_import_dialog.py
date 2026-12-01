@@ -7,7 +7,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog,
                                QDialogButtonBox, QHBoxLayout, QHeaderView, QLabel, QListWidget,
-                               QListWidgetItem, QMessageBox, QSplitter, QTableWidget,
+                               QListWidgetItem, QMessageBox, QPushButton, QSplitter, QTableWidget,
                                QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
 from ..rawimport import (DUP, GUESS, MISSING, OK, STATUS_TEXT, FolderScan, build_project, natural_key,
@@ -64,6 +64,25 @@ class RawImportDialog(QDialog):
         self.opt_comp.setEnabled(has_comp)
         self.opt_comp.setVisible(has_comp)
 
+        # motion index: VideoFreeze's own, or computed from the videos by background subtraction
+        self.bgsub_params = None
+        self.source = QComboBox()
+        self.source.addItem("VideoFreeze 运动指数（.raw）", "raw")
+        self.source.addItem("由视频计算（背景差分）", "bgsub")
+        self.source.setToolTip("背景差分：从每个 box 的视频中分割出小鼠，用小鼠身上的画面变化作为运动指数")
+        self.btn_bgsub = QPushButton("背景差分参数与预览…")
+        self.btn_bgsub.clicked.connect(self.edit_bgsub)
+        self.btn_bgsub.setEnabled(False)
+        self.source.currentIndexChanged.connect(self._on_source)
+        src_row = QHBoxLayout()
+        src_row.addWidget(QLabel("运动指数来源："))
+        src_row.addWidget(self.source)
+        src_row.addWidget(self.btn_bgsub)
+        src_row.addStretch()
+        if not any(b.video for b in scan.boxes):
+            self.source.setEnabled(False)
+            self.source.setToolTip("文件夹中没有找到视频")
+
         self.problems = QLabel()
         self.problems.setWordWrap(True)
         self.problems.setStyleSheet("color: #C62828;")
@@ -79,6 +98,7 @@ class RawImportDialog(QDialog):
         lay = QVBoxLayout(self)
         lay.addWidget(head)
         lay.addWidget(self.tabs, 1)
+        lay.addLayout(src_row)
         lay.addWidget(self.opt_vf)
         lay.addWidget(self.opt_comp)
         lay.addWidget(self.problems)
@@ -273,6 +293,10 @@ class RawImportDialog(QDialog):
     # ------------------------------------------------------------ finish
     def _update_problems(self):
         probs = self.scan.validate()
+        if self.use_bgsub():
+            probs += [f"{self.scan.day(b.day).name} · {b.session} · {b.box_name}：没有视频，"
+                      "不能用背景差分（取消勾选或改用 VideoFreeze 运动指数）"
+                      for b in self.scan.boxes if b.include and not b.video]
         n_skip = sum(not b.include for b in self.scan.boxes)
         msg = ""
         if probs:
@@ -285,10 +309,54 @@ class RawImportDialog(QDialog):
         self.problems.setStyleSheet("color: #C62828;" if probs else "color: gray;")
         self.buttons.button(QDialogButtonBox.Ok).setEnabled(not probs)
 
+    # ------------------------------------------------------- motion source
+    def use_bgsub(self) -> bool:
+        return self.source.currentData() == "bgsub"
+
+    def _on_source(self):
+        self.btn_bgsub.setEnabled(self.use_bgsub())
+        self._update_problems()
+
+    def edit_bgsub(self):
+        from ..bgsub import BgSubParams
+        from .bgsub_dialog import BgSubPreviewDialog, ensure_decoder
+        if not ensure_decoder(self):
+            return
+        vids, seen = [], set()
+        for b in self.scan.boxes:
+            if b.include and b.video and (b.video, b.video_track) not in seen:
+                seen.add((b.video, b.video_track))
+                vids.append((f"{self.scan.day(b.day).name} · {b.animal or b.box_name}（{Path(b.video).name}）",
+                             b.video, b.video_track))
+        if not vids:
+            QMessageBox.information(self, "没有视频", "选中的记录都没有视频。")
+            return
+        dlg = BgSubPreviewDialog(vids, self.bgsub_params or BgSubParams(), self)
+        if dlg.exec() == QDialog.Accepted:
+            self.bgsub_params = dlg.params()
+
     def accept(self):
+        video_motion = None
+        if self.use_bgsub():
+            from ..bgsub import BgSubParams
+            from ..rawimport import boxes_without_video, compute_video_motion
+            from .bgsub_dialog import ensure_decoder, run_with_progress
+            if not ensure_decoder(self):
+                return
+            if self.scan.validate():
+                QMessageBox.warning(self, "无法创建项目", "\n".join(self.scan.validate()))
+                return
+            params = self.bgsub_params or BgSubParams()
+            n = len({b.video for b in self.scan.boxes if b.include and b.video})
+            video_motion = run_with_progress(
+                self, f"正在从 {n} 段视频计算运动指数（背景差分）…",
+                lambda prog, cancelled: compute_video_motion(self.scan, params, prog, cancelled))
+            if video_motion is None:
+                return
         try:
             self.project = build_project(self.scan, self.groups(), vf_columns=self.opt_vf.isChecked(),
-                                         component_windows=self.opt_comp.isChecked())
+                                         component_windows=self.opt_comp.isChecked(),
+                                         video_motion=video_motion)
         except Exception as e:  # noqa: BLE001
             QMessageBox.warning(self, "无法创建项目", str(e))
             return

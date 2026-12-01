@@ -337,12 +337,50 @@ def suggestions(scan: FolderScan, box: BoxEntry) -> list[str]:
     return [a for a in ids if a not in present] + [a for a in ids if a in present]
 
 
+def video_jobs(scan: FolderScan) -> dict[str, list[BoxEntry]]:
+    """{video file: included boxes shown in it}, for computing the motion index from video."""
+    jobs: dict[str, list[BoxEntry]] = {}
+    for b in scan.boxes:
+        if b.include and b.video:
+            jobs.setdefault(b.video, []).append(b)
+    return jobs
+
+
+def boxes_without_video(scan: FolderScan) -> list[BoxEntry]:
+    return [b for b in scan.boxes if b.include and not b.video]
+
+
+def compute_video_motion(scan: FolderScan, params=None, progress=None, cancelled=None) -> dict:
+    """Background-subtraction motion index for every included box with a video:
+    {(raw_path, box): VideoMotion}. Each video file is decoded once for all its boxes
+    (VideoFreeze stores one stream per box, see ``BoxEntry.video_track``)."""
+    from .bgsub import analyze_video
+    jobs = video_jobs(scan)
+    out = {}
+    for n, (video, boxes) in enumerate(jobs.items()):
+        tracks = sorted({b.video_track for b in boxes})
+
+        def prog(f, n=n, video=video):
+            if progress:
+                progress((n + f) / len(jobs), Path(video).name)
+        res = {r.stream: r for r in analyze_video(video, tracks, params, prog, cancelled)}
+        for b in boxes:
+            out[(b.raw_path, b.box)] = res[b.video_track]
+    return out
+
+
 def build_project(scan: FolderScan, groups: dict[str, str] | None = None,
                   vf_columns: bool = True, component_windows: bool = False,
-                  name: str | None = None) -> Project:
+                  name: str | None = None, video_motion: dict | None = None) -> Project:
     """Create a project from the (corrected) scan: one experiment day per sub-folder,
-    protocol events per day, a video (and video track) per animal and day."""
+    protocol events per day, a video (and video track) per animal and day.
+
+    With ``video_motion`` (from ``compute_video_motion``) the motion index of every box is
+    the background-subtraction index computed from its video instead of VideoFreeze's."""
     probs = scan.validate()
+    if video_motion is not None:
+        probs += [f"{scan.day(b.day).name} · {b.session} · {b.box_name}：没有视频，无法用背景差分"
+                  for b in scan.boxes if b.include and (b.raw_path, b.box) not in video_motion]
     if probs:
         raise ValueError("\n".join(probs))
     p = Project(name=name or scan.root.name)
@@ -355,13 +393,21 @@ def build_project(scan: FolderScan, groups: dict[str, str] | None = None,
         boxes = sorted((b for b in scan.boxes if b.include and b.day == d.key),
                        key=lambda b: natural_key(b.animal))
         for b in boxes:
-            cols[b.animal.strip()] = scan.recordings[b.raw_path].motion[b.box]
+            if video_motion is not None:
+                cols[b.animal.strip()] = video_motion[(b.raw_path, b.box)].motion
+            else:
+                cols[b.animal.strip()] = scan.recordings[b.raw_path].motion[b.box]
         n = max(len(v) for v in cols.values())
         df = pd.DataFrame({a: np.pad(v, (0, n - len(v)), constant_values=np.nan)
                            for a, v in cols.items()})
         df.index.name = "frame"
         srcs = sorted({b.raw_path.name for b in boxes}, key=natural_key)
-        day_name = p.add_session(df, f"{d.key}（{len(srcs)} 个 .raw）", d.name.strip())
+        src = f"{d.key}（{len(srcs)} 个 .raw）"
+        if video_motion is not None:
+            src = f"{d.key}（{len(srcs)} 段视频，背景差分）"
+        day_name = p.add_session(df, src, d.name.strip())
+        if video_motion is not None:
+            p.motion_sources[day_name] = "bgsub"
         sess = day_name if multi else ""
         p.events += [Window(e.name, e.start_s, e.end_s, e.kind, sess) for e in d.events]
         if component_windows:
@@ -380,4 +426,13 @@ def build_project(scan: FolderScan, groups: dict[str, str] | None = None,
         p.groups = {a: g for a, g in groups.items() if g and a in p.animals}
     p.notes = (f"由原始数据文件夹导入：{scan.root}\n"
                + "\n".join(f"{d.name}：protocol “{d.protocol}”，{len(d.events)} 个事件" for d in days))
+    if video_motion is not None:
+        first = next(iter(video_motion.values()), None)
+        if first is not None:
+            p.bgsub_params = first.params.to_dict()
+            p.notes += "\n运动指数由视频计算（" + first.params.describe() + "）"
+        warn = [f"{scan.day(b.day).name} · {b.animal}：{video_motion[(b.raw_path, b.box)].warning()}"
+                for b in scan.boxes if b.include and video_motion[(b.raw_path, b.box)].warning()]
+        if warn:
+            p.notes += "\n注意：\n" + "\n".join(warn)
     return p

@@ -297,3 +297,43 @@ def test_gui_import_raw_folder(app, tmp_path):
     assert w.video.video_tracks["train | 1-2"] == 0
     w._dirty = False
     w.close()
+
+
+def test_gui_import_videos_bgsub(app, tmp_path):
+    import numpy as np
+    from hmm_cfc.bgsub import BgSubParams
+    from hmm_cfc.gui.bgsub_dialog import BgSubPreviewDialog, VideoImportDialog
+    from hmm_cfc.gui.main_window import MainWindow
+    from tests.video_fixture import mouse_frames, moving_pattern, write_video
+
+    n = 300
+    mv = moving_pattern(n)
+    v1 = str(write_video(tmp_path / "m1.avi", [mouse_frames(n, mv, 0)]))
+    v2 = str(write_video(tmp_path / "pair.avi", [mouse_frames(n, ~mv, 1), mouse_frames(n, mv, 2)]))
+
+    dlg = VideoImportDialog([v1, v2], "Day 1")
+    assert dlg.table.rowCount() == 3
+    assert list(dlg.assignments()) == ["m1", "pair#1", "pair#2"]
+    dlg.table.item(1, 3).setText("m1")
+    assert any("重复" in x for x in dlg.problems())
+    dlg.table.item(1, 3).setText("")
+    assert not dlg.problems() and list(dlg.assignments()) == ["m1", "pair#2"]
+
+    pv = BgSubPreviewDialog([("a", v2, 1)], BgSubParams())
+    assert pv._pv is not None and pv._pv["frames"]
+    pv.form.threshold.setValue(60)
+    pv.form.polarity.setCurrentIndex(2)       # "light": new background
+    assert pv.params().threshold == 60 and pv.params().polarity == "light"
+    assert pv._pv["mode"] == "light"
+
+    w = MainWindow()
+    sess = w.import_videos([v1, v2], show_dialog=False, name="Train",
+                           animals={"m1": (v1, 0), "m2": (v2, 1), "m3": (v2, 0)})
+    p = w.project
+    assert sess == "Train" and p.motion_sources == {"Train": "bgsub"}
+    assert list(p.sessions["Train"].columns) == ["m1", "m2", "m3"]
+    assert p.video_tracks == {"m1": 0, "m2": 1, "m3": 0}
+    w.import_videos([v1], show_dialog=False, name="Test", animals={"m1": (v1, 0)})
+    assert p.video_tracks["Train | m2"] == 1 and p.videos["Test | m1"] == v1
+    w._dirty = False
+    w.close()

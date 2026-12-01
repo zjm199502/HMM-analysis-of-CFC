@@ -48,6 +48,8 @@ class Project:
     videos: dict[str, str] = field(default_factory=dict)
     video_tracks: dict[str, int] = field(default_factory=dict)     # key -> video stream index
     video_offset_s: float = 0.0
+    motion_sources: dict[str, str] = field(default_factory=dict)  # day -> "bgsub" if computed from video
+    bgsub_params: dict = field(default_factory=dict)              # background-subtraction settings used
     notes: str = ""
     result: object | None = None                # AnalysisResult
     path: Path | None = None
@@ -102,6 +104,7 @@ class Project:
     def remove_session(self, name: str):
         self.sessions.pop(name, None)
         self.source_files.pop(name, None)
+        self.motion_sources.pop(name, None)
         self.events = [e for e in self.events if e.session != name]
         self.windows = [w for w in self.windows if w.session != name]
         alive = set(self.animals)
@@ -113,6 +116,7 @@ class Project:
             return False
         self.sessions = {(new if k == old else k): v for k, v in self.sessions.items()}
         self.source_files = {(new if k == old else k): v for k, v in self.source_files.items()}
+        self.motion_sources = {(new if k == old else k): v for k, v in self.motion_sources.items()}
         for x in self.events + self.windows:
             if x.session == old:
                 x.session = new
@@ -145,6 +149,8 @@ class Project:
             "videos": self.videos,
             "video_tracks": self.video_tracks,
             "video_offset_s": self.video_offset_s,
+            "motion_sources": self.motion_sources,
+            "bgsub_params": self.bgsub_params,
             "notes": self.notes,
         }
 
@@ -203,6 +209,8 @@ class Project:
                 videos=s.get("videos", {}),
                 video_tracks={k: int(v) for k, v in s.get("video_tracks", {}).items()},
                 video_offset_s=s.get("video_offset_s", 0.0),
+                motion_sources=dict(s.get("motion_sources", {})),
+                bgsub_params=dict(s.get("bgsub_params", {})),
                 notes=s.get("notes", ""), result=result, path=path,
                 created=s.get("created", ""))
         return p
