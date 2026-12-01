@@ -34,7 +34,7 @@ hmm-cfc-gui
 - **Windows 10/11（64 位）**：`HMM-CFC-…-Windows-x64-Setup.exe`，双击后一路"下一步"，无需管理员权限，自动创建开始菜单和桌面快捷方式。若出现"Windows 已保护你的电脑"，点"更多信息 → 仍要运行"。
 - **macOS（M1–M4 芯片）**：`HMM-CFC-…-macOS-arm64.dmg`，打开后把 HMM-CFC 拖到"应用程序"。软件没有 Apple 签名，第一次打开时在"应用程序"里按住 Control 点按 HMM-CFC →"打开"；仍被拦截时到"系统设置 → 隐私与安全性"点"仍要打开"。
 
-发布新版本：修改 `hmm_cfc/__init__.py` 和 `pyproject.toml` 里的版本号，在 `packaging/release_notes/` 写好说明，推送 `vX.Y.Z` 标签，GitHub Actions 会自动构建两个安装包、更新补丁并发布 Release。
+发布新版本：修改 `hmm_cfc/__init__.py` 和 `pyproject.toml` 里的版本号，在 `packaging/release_notes/vX.Y.Z.md` 写好说明，合并到 main 即可。`auto-release.yml` 发现新版本号后会自动构建两个安装包和更新补丁，并创建 `vX.Y.Z` 标签和 Release；已安装的软件下次启动时会提示更新。（手动在 GitHub 上发布 Release 或推送标签也仍然可以。）
 
 ### 自动更新
 
