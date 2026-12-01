@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
                                QLineEdit, QListWidget, QMainWindow, QMessageBox, QProgressBar,
                                QPushButton, QScrollArea, QSpinBox, QSplitter, QTableWidget,
                                QTableWidgetItem, QTabWidget, QToolTip, QVBoxLayout, QWidget,
-                               QFrame, QSizePolicy, QMenu)
+                               QFrame, QSizePolicy, QMenu, QToolButton)
 
 from .. import embedding, plots, updater
 from ..io import load_animal_table, load_motion_index
@@ -39,6 +39,17 @@ METRICS = [("时间占比", "occupancy_", "Fraction of time"),
            ("状态稳定性 P(停留)", "stability_", "State stability P(stay)")]
 DATA_FILTER = "Motion index (*.xlsx *.xls *.csv *.txt *.tsv)"
 PROJECT_FILTER = f"HMM-CFC 项目 (*{PROJECT_SUFFIX})"
+
+
+class _StayOpenMenu(QMenu):
+    """Menu whose checkable items can be toggled without closing it (multi-select)."""
+
+    def mouseReleaseEvent(self, e):
+        a = self.activeAction()
+        if a is not None and a.isCheckable() and a.isEnabled():
+            a.trigger()
+            return
+        super().mouseReleaseEvent(e)
 
 
 class MainWindow(QMainWindow):
@@ -184,6 +195,30 @@ class MainWindow(QMainWindow):
             row.addWidget(wd)
         row.addStretch()
         lay.addLayout(row)
+        row2 = QHBoxLayout()
+        self.embed_hl_btn = QToolButton()
+        self.embed_hl_btn.setText("突出显示动物 ▾")
+        self.embed_hl_btn.setPopupMode(QToolButton.InstantPopup)
+        self.embed_hl_btn.setToolTip("选择一只或多只动物：它们的点会突出显示，其余变灰")
+        self.embed_hl_menu = _StayOpenMenu(self)
+        self.embed_hl_btn.setMenu(self.embed_hl_menu)
+        self.embed_connect = QCheckBox("按时间顺序连线（▲ 起点，■ 终点）")
+        self.embed_connect.setEnabled(False)
+        self.embed_by_animal = QCheckBox("按动物着色")
+        self.embed_by_animal.setToolTip("勾选：突出显示的点每只动物一种颜色；不勾选：按状态 / 分组着色")
+        self.embed_by_animal.setEnabled(False)
+        self.embed_by_animal.toggled.connect(lambda _: self._redraw_embedding())
+        self.embed_hl_clear = QPushButton("取消突出显示")
+        self.embed_hl_clear.setEnabled(False)
+        self.embed_hl_clear.clicked.connect(lambda: self.set_embed_highlight([]))
+        self.embed_connect.toggled.connect(lambda _: self._redraw_embedding())
+        row2.addWidget(self.embed_hl_btn)
+        row2.addWidget(self.embed_by_animal)
+        row2.addWidget(self.embed_connect)
+        row2.addWidget(self.embed_hl_clear)
+        row2.addStretch()
+        lay.addLayout(row2)
+        self._embed_highlight: list[str] = []
         self.embed_info = QLabel("")
         self.embed_info.setStyleSheet("color: #666;")
         self.embed_info.setWordWrap(True)
@@ -1038,6 +1073,7 @@ class MainWindow(QMainWindow):
         self.table_view.set_frame(res.window_metrics)
         self.video.set_data(res.binned, res, res.config.pre.fps)
         self._fill_embed_combos()
+        self._fill_highlight_menu()
         self._draw_embedding()
 
     def _wm(self) -> pd.DataFrame:
@@ -1102,6 +1138,47 @@ class MainWindow(QMainWindow):
             res.groups or None, res.names))
 
     # ================================================================ PCA / UMAP
+    def _fill_highlight_menu(self):
+        m = self.embed_hl_menu
+        m.clear()
+        res = self.project.result
+        animals = list(dict.fromkeys(split_key(k)[1] for k in res.animals)) if res else []
+        for a in animals:
+            g = self.project.groups.get(a, "")
+            act = m.addAction(f"{a}（{g}）" if g else a)
+            act.setCheckable(True)
+            act.setChecked(a in self._embed_highlight)
+            act.setData(a)
+            act.toggled.connect(lambda _on: self._on_highlight_menu())
+        self._embed_hl_state()
+
+    def _on_highlight_menu(self):
+        self._embed_highlight = [a.data() for a in self.embed_hl_menu.actions()
+                                 if a.isCheckable() and a.isChecked()]
+        self._embed_hl_state()
+        self._redraw_embedding()
+
+    def set_embed_highlight(self, animals):
+        """Highlight these animal IDs in the PCA / UMAP plot (empty = none)."""
+        self._embed_highlight = list(animals)
+        for a in self.embed_hl_menu.actions():
+            a.blockSignals(True)
+            a.setChecked(a.data() in self._embed_highlight)
+            a.blockSignals(False)
+        self._embed_hl_state()
+        self._redraw_embedding()
+
+    def _embed_hl_state(self):
+        n = len(self._embed_highlight)
+        self.embed_hl_btn.setText(f"突出显示动物（{n}）▾" if n else "突出显示动物 ▾")
+        self.embed_connect.setEnabled(n > 0)
+        self.embed_by_animal.setEnabled(n > 0)
+        self.embed_hl_clear.setEnabled(n > 0)
+
+    def _redraw_embedding(self):
+        if self._embed_last is not None:
+            self._show_embedding(self._embed_last)
+
     def _fill_embed_combos(self):
         res = self.project.result
         wm = self._wm()
@@ -1196,7 +1273,9 @@ class MainWindow(QMainWindow):
         seed = self.seed.value()
         if bins:
             ctx = self.embed_context.value()
-            job = lambda: embedding.embed_bins(res, method, ctx, seed=seed)   # noqa: E731
+            mp = 50000 if method == "PCA" else embedding.MAX_POINTS_DEFAULT
+            job = lambda: embedding.embed_bins(res, method, ctx, seed=seed,   # noqa: E731
+                                               max_points=mp)
         else:
             table, key_col, times, wl = self._embed_rows_table()
             if table is None or len(table) < 3:
@@ -1264,8 +1343,16 @@ class MainWindow(QMainWindow):
                     f"特征为各状态的时间占比、平均持续时长、稳定性和转换概率（标准化）。颜色 = {col}。")
         if emb.method == "UMAP":
             info += " UMAP 图中簇间距离和簇大小没有定量意义。"
+        info += " Shift+点击一个点 = 突出显示 / 取消该动物。"
+        hl = [a for a in self._embed_highlight if a in set(self.project.animals)]
+        if hl:
+            info += f" 突出显示：{'、'.join(hl[:8])}{' 等' if len(hl) > 8 else ''}。"
+            if emb.n_total > len(emb.labels) and emb.kind == "bins":
+                info += " （UMAP 只用了部分时间点，连线会跳过未取样的时间点。）"
         self.embed_info.setText(info)
-        fig = plots.plot_embedding(emb, title, state_palette=emb.kind == "bins")
+        fig = plots.plot_embedding(emb, title, state_palette=emb.kind == "bins", highlight=hl,
+                                   connect=self.embed_connect.isChecked(),
+                                   color_by_animal=self.embed_by_animal.isChecked())
         self.embed_fig.set_figure(fig, min_height=420)
         fig.canvas.mpl_connect("pick_event", self._on_embed_pick)
 
@@ -1281,6 +1368,11 @@ class MainWindow(QMainWindow):
         text = f"{key}{f'（{g}）' if g else ''}" + (f"  t = {t:.0f} s" if t == t else "")
         QToolTip.showText(QCursor.pos(), text)
         self.status.setText(text)
+        if ev.mouseevent.key == "shift":
+            a = split_key(key)[1]
+            hl = [x for x in self._embed_highlight if x != a]
+            self.set_embed_highlight(hl if a in self._embed_highlight else hl + [a])
+            return
         if ev.mouseevent.dblclick:
             self.show_in_video(key, t if t == t else 0.0)
 

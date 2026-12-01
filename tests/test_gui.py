@@ -227,3 +227,38 @@ def test_gui_custom_columns_embedding_help(app, tmp_path, monkeypatch):
     assert "检查更新…" in texts and "分类方法介绍…" in texts and "启动时自动检查更新" in texts
     w._dirty = False
     w.close()
+
+
+def test_embedding_highlight_animals(app, tmp_path):
+    from hmm_cfc.gui.main_window import MainWindow
+    df, _ = synthetic_motion(6, 120, seed=4)
+    f = tmp_path / "d.csv"
+    df.to_csv(f, header=False, index=False)
+    w = MainWindow()
+    w.restarts.setValue(2)
+    w.import_data(str(f))
+    w.run_analysis()
+    while w.worker.isRunning():
+        pump(app, 0.2)
+    pump(app, 0.5)
+    acts = [a for a in w.embed_hl_menu.actions() if a.isCheckable()]
+    assert len(acts) == 6 and not w.embed_connect.isEnabled()
+    a0, a1 = acts[0].data(), acts[1].data()
+    acts[0].setChecked(True)
+    acts[1].setChecked(True)
+    assert w._embed_highlight == [a0, a1] and w.embed_connect.isEnabled()
+    w.embed_connect.setChecked(True)
+    ax = w.embed_fig.canvas.figure.axes[0]
+    assert "highlighted" in ax.get_title("left")
+    assert sum(1 for ln in ax.get_lines() if len(ln.get_xdata()) > 2) == 2   # one path per animal
+    w.embed_by_animal.setChecked(True)
+    labels = [t.get_text() for t in w.embed_fig.canvas.figure.axes[0].get_legend().get_texts()]
+    assert any(t.startswith(a0) for t in labels) and any(t.startswith(a1) for t in labels)
+    w.embed_kind.setCurrentIndex(1)                     # animal view keeps the highlight
+    pump(app, 0.2)
+    assert "highlighted" in w.embed_fig.canvas.figure.axes[0].get_title("left")
+    w.set_embed_highlight([])
+    assert not any(a.isChecked() for a in acts)
+    assert "highlighted" not in w.embed_fig.canvas.figure.axes[0].get_title("left")
+    w._dirty = False
+    w.close()

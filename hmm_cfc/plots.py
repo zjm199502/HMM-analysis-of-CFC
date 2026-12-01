@@ -356,43 +356,100 @@ def plot_group_transitions(metrics: pd.DataFrame, groups: dict[str, str] | None,
     return fig
 
 
-def plot_embedding(emb, title: str = "", state_palette: bool = False) -> Figure:
+def _animal_id(key) -> str:
+    return str(key).split(" | ")[-1]
+
+
+def plot_embedding(emb, title: str = "", state_palette: bool = False,
+                   highlight=None, connect: bool = False,
+                   color_by_animal: bool = False) -> Figure:
     """Scatter plot of a 2-D embedding (see ``embedding.py``), one colour per label.
 
     ``state_palette``: colour labels with the HMM state colours (labels = state names in
-    ``emb.label_order``) instead of the group colours. Each scatter artist carries
-    ``hmm_keys`` / ``hmm_times`` so the GUI can tell which point was clicked."""
+    ``emb.label_order``) instead of the group colours. ``highlight``: animal IDs (or full
+    "Day | Animal" keys) whose points are emphasised while all other points are greyed out;
+    with ``connect`` each highlighted animal's points are joined in time order, and with
+    ``color_by_animal`` highlighted points get one colour per animal instead of per label. Each scatter
+    artist carries ``hmm_keys`` / ``hmm_times`` so the GUI can tell which point was clicked."""
     fig = Figure(figsize=(6.4, 5.0), layout="constrained")
     ax = fig.add_subplot()
     order = emb.label_order or sorted(set(emb.labels))
     labels = np.asarray(emb.labels, dtype=object)
+    keys = np.asarray(emb.keys, dtype=object)
+    times = np.asarray(emb.times, dtype=float)
     if state_palette:
         cols = state_colors(len(order))
     else:
         cols = [GROUP_COLORS[i % len(GROUP_COLORS)] if lab != "（未填写）" else "#B0B0B0"
                 for i, lab in enumerate(order)]
     many = len(labels) > 1500
-    for lab, c in zip(order, cols):
-        m = labels == lab
-        if not m.any():
-            continue
-        sc = ax.scatter(emb.coords[m, 0], emb.coords[m, 1], s=4 if many else 36, color=c,
-                        alpha=0.45 if many else 0.85, linewidths=0 if many else 0.5,
-                        edgecolors="white", label=f"{lab} (n={int(m.sum())})",
-                        picker=True, pickradius=4 if many else 6)
-        sc.hmm_keys = [k for k, mm in zip(emb.keys, m) if mm]
-        sc.hmm_times = np.asarray(emb.times)[m]
-        if emb.kind == "animals" and len(labels) <= 60:
-            for (x, y), k in zip(emb.coords[m], sc.hmm_keys):
-                ax.annotate(str(k).split(" | ")[-1], (x, y), textcoords="offset points",
-                            xytext=(4, 3), fontsize=6, color="#555")
+    hl_set = {str(h) for h in (highlight or [])}
+    hl = np.array([k in hl_set or _animal_id(k) in hl_set for k in keys], dtype=bool) \
+        if hl_set else np.zeros(len(keys), dtype=bool)
+    small, big = (4, 36) if many else (36, 60)
+
+    def scatter(m, **kw):
+        sc = ax.scatter(emb.coords[m, 0], emb.coords[m, 1], picker=True,
+                        pickradius=4 if many else 6, **kw)
+        sc.hmm_keys = list(keys[m])
+        sc.hmm_times = times[m]
+        return sc
+
+    if hl.any():
+        rest = ~hl
+        if rest.any():
+            scatter(rest, s=small, color="#D0D0D0", alpha=0.35 if many else 0.6, linewidths=0,
+                    label=f"other animals (n={int(rest.sum())})")
+        if connect:
+            line_cols = colormaps["tab10"].colors
+            for i, k in enumerate(dict.fromkeys(keys[hl])):
+                m = keys == k
+                o = np.argsort(times[m]) if np.isfinite(times[m]).all() else np.arange(m.sum())
+                xy = emb.coords[m][o]
+                c = line_cols[i % len(line_cols)]
+                ax.plot(xy[:, 0], xy[:, 1], "-", color=c, lw=0.8, alpha=0.8, zorder=2)
+                ax.plot(*xy[0], marker="^", ms=8, color=c, mec="black", mew=0.6, zorder=4,
+                        label=None if color_by_animal else f"{k}: start")
+                ax.plot(*xy[-1], marker="s", ms=7, color=c, mec="black", mew=0.6, zorder=4)
+        if color_by_animal:
+            line_cols = colormaps["tab10"].colors
+            for i, k in enumerate(dict.fromkeys(keys[hl])):
+                m = keys == k
+                scatter(m, s=big, color=line_cols[i % len(line_cols)], alpha=0.95,
+                        linewidths=0.5, edgecolors="black", label=f"{k} (n={int(m.sum())})",
+                        zorder=3)
+        else:
+            for lab, c in zip(order, cols):
+                m = (labels == lab) & hl
+                if m.any():
+                    scatter(m, s=big, color=c, alpha=0.95, linewidths=0.5, edgecolors="black",
+                            label=f"{lab} (n={int(m.sum())})", zorder=3)
+        if emb.kind == "animals":
+            for (x, y), k in zip(emb.coords[hl], keys[hl]):
+                ax.annotate(_animal_id(k), (x, y), textcoords="offset points", xytext=(4, 3),
+                            fontsize=7, color="#222", weight="bold")
+        names = sorted({_animal_id(k) for k in keys[hl]})
+        title = (title + "  " if title else "") + "highlighted: " + ", ".join(names[:6]) + \
+            (f" +{len(names) - 6}" if len(names) > 6 else "")
+    else:
+        for lab, c in zip(order, cols):
+            m = labels == lab
+            if not m.any():
+                continue
+            sc = scatter(m, s=small, color=c, alpha=0.45 if many else 0.85,
+                         linewidths=0 if many else 0.5, edgecolors="white",
+                         label=f"{lab} (n={int(m.sum())})")
+            if emb.kind == "animals" and len(labels) <= 60:
+                for (x, y), k in zip(emb.coords[m], sc.hmm_keys):
+                    ax.annotate(_animal_id(k), (x, y), textcoords="offset points",
+                                xytext=(4, 3), fontsize=6, color="#555")
     if emb.method == "PCA" and emb.explained:
         ax.set_xlabel(f"PC1 ({emb.explained[0] * 100:.1f}% variance)")
         ax.set_ylabel(f"PC2 ({emb.explained[1] * 100:.1f}% variance)")
     else:
         ax.set_xlabel(f"{emb.method} 1")
         ax.set_ylabel(f"{emb.method} 2")
-    leg = ax.legend(frameon=False, loc="best", markerscale=3 if many else 1)
+    leg = ax.legend(frameon=False, loc="best", markerscale=3 if many and not hl.any() else 1)
     for h in leg.legend_handles:
         h.set_alpha(1)
     ax.spines[["top", "right"]].set_visible(False)
