@@ -42,6 +42,7 @@ jobs:
             --collect-submodules umap --collect-submodules pynndescent \
             --hidden-import patch_loader \
             --collect-submodules hmmlearn \
+            --collect-submodules av \
             --collect-submodules sklearn.utils \
             --hidden-import scipy.special._cdflib \
             packaging/launch_gui.py
@@ -96,6 +97,7 @@ jobs:
             --collect-submodules umap --collect-submodules pynndescent \
             --hidden-import patch_loader \
             --collect-submodules hmmlearn \
+            --collect-submodules av \
             --collect-submodules sklearn.utils \
             --hidden-import scipy.special._cdflib \
             packaging/launch_gui.py

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import time
 
@@ -512,6 +513,7 @@ class MainWindow(QMainWindow):
         tb.addSeparator()
         act("导入原始数据文件夹…", self.import_raw_folder_dialog, QKeySequence("Ctrl+Shift+O"), True)
         act("添加实验日（motion index）…", self.import_data_dialog, None, True)
+        act("从视频导入（背景差分）…", self.import_videos_dialog, None, True)
         act("导入 protocol…", self.protocol.load_protocol_dialog, None, True)
         act("导出结果（Excel + 图）…", self.export_dialog, QKeySequence("Ctrl+E"), True)
         m.addSeparator()
@@ -895,6 +897,65 @@ class MainWindow(QMainWindow):
         self.status.setText(f"已从原始数据创建项目：{len(p.sessions)} 个实验日、{len(p.animals)} 只动物、"
                             f"{len(p.events)} 个 protocol 事件、{n_vid} 段视频。请检查分组后运行分析。")
         return dlg
+
+    def import_videos_dialog(self):
+        from .bgsub_dialog import VIDEO_FILTER
+        files, _ = QFileDialog.getOpenFileNames(self, "选择视频（每段视频一个实验日的若干动物，可多选）", "",
+                                                VIDEO_FILTER)
+        if files:
+            self.import_videos(files)
+
+    def import_videos(self, files, show_dialog: bool = True, name: str | None = None,
+                      animals: dict[str, tuple[str, int]] | None = None):
+        """Compute the motion index of plain video files by background subtraction and add
+        them as one experiment day (videos are linked for synced playback)."""
+        from ..bgsub import BgSubParams, analyze_video, motion_table
+        from .bgsub_dialog import VideoImportDialog, summarize_warnings
+        p = self.project
+        params = BgSubParams.from_dict(p.bgsub_params) if p.bgsub_params else BgSubParams()
+        default = name or (f"Day {len(p.sessions) + 1}" if p.has_data else "Day 1")
+        if show_dialog:
+            dlg = VideoImportDialog(list(files), default, params, self)
+            if dlg.exec() != QDialog.Accepted or not dlg.results:
+                return None
+            results, day, params = dlg.results, dlg.day.text().strip(), dlg.params_
+        else:   # scripted use / tests: {animal: (video, stream)}
+            animals = animals or {Path(f).stem: (f, 0) for f in files}
+            results = {}
+            for a, (f, s) in animals.items():
+                results[a] = analyze_video(f, [s], params)[0]
+            day = default
+        df = motion_table(results)
+        fps = float(np.median([r.fps for r in results.values()]))
+        if not p.has_data:
+            self.fps.setValue(fps)
+            p.config.pre.fps = fps
+        was_multi = p.has_data
+        sess = p.add_session(df, f"{len(set(r.path for r in results.values()))} 段视频（背景差分）", day)
+        p.motion_sources[sess] = "bgsub"
+        p.bgsub_params = params.to_dict()
+        if was_multi and len(p.sessions) == 2:   # the first day's video keys gain the day name
+            first = next(iter(p.sessions))
+            p.videos = {(k if " | " in k else f"{first} | {k}"): v for k, v in p.videos.items()}
+            p.video_tracks = {(k if " | " in k else f"{first} | {k}"): v for k, v in p.video_tracks.items()}
+        for a, r in results.items():
+            key = f"{sess} | {a}" if p.multi_day else a
+            p.videos[key] = r.path
+            p.video_tracks[key] = r.stream
+        p.notes += ("\n" if p.notes else "") + f"{sess}：运动指数由视频计算（{params.describe()}）"
+        if p.name in ("", "Untitled"):
+            p.name = Path(files[0]).stem
+            self.name_edit.setText(p.name)
+        self._refresh_all()
+        self._set_dirty()
+        warn = summarize_warnings(results)
+        self.status.setText(f"已从视频添加实验日“{sess}”：{df.shape[1]} 只动物 × {df.shape[0]} 帧（背景差分）。"
+                            + ("部分动物检测率偏低，见项目备注。" if warn else ""))
+        if warn:
+            p.notes += "\n注意：\n" + warn
+            if show_dialog:
+                QMessageBox.information(self, "请检查", warn)
+        return sess
 
     def import_data_dialog(self):
         files, _ = QFileDialog.getOpenFileNames(self, "添加实验日（可多选）", "", DATA_FILTER)

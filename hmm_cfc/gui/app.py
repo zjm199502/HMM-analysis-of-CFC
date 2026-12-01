@@ -29,6 +29,15 @@ def selftest() -> int:
     if os.environ.get("HMM_CFC_SELFTEST_UMAP", "1") != "0":
         emb = embedding.embed_bins(res, "UMAP", max_points=400)
         print(f"selftest umap ok: {emb.coords.shape}")
+    from .. import bgsub
+    import av
+    av.codec.Codec("wmv3", "r")          # VideoFreeze videos are WMV3
+    frames = rng.integers(150, 210, size=(20, 60, 80)).astype(np.uint8)
+    bg, mode = bgsub.estimate_background(frames, bgsub.BgSubParams())
+    f = frames[0].copy()
+    f[20:35, 30:50] = 20
+    m = bgsub.segment(f, bg, bgsub.BgSubParams(), mode)
+    print(f"selftest bgsub ok: av {av.__version__}, mouse area {int(m.sum())}")
     from PySide6.QtWidgets import QApplication
     from .main_window import MainWindow
     app = QApplication.instance() or QApplication([])
