@@ -46,6 +46,7 @@ class Project:
     windows: list[Window] = field(default_factory=list)
     config: AnalysisConfig = field(default_factory=AnalysisConfig)
     videos: dict[str, str] = field(default_factory=dict)
+    video_tracks: dict[str, int] = field(default_factory=dict)     # key -> video stream index
     video_offset_s: float = 0.0
     notes: str = ""
     result: object | None = None                # AnalysisResult
@@ -142,6 +143,7 @@ class Project:
             "fixed_k": cfg.fixed_k,
             "timecourse_window_s": cfg.timecourse_window_s,
             "videos": self.videos,
+            "video_tracks": self.video_tracks,
             "video_offset_s": self.video_offset_s,
             "notes": self.notes,
         }
@@ -198,7 +200,9 @@ class Project:
                              for a, d in s.get("animal_info", {}).items()},
                 events=[Window(**_known(Window, e)) for e in s.get("events", [])],
                 windows=[Window(**_known(Window, w)) for w in s.get("windows", [])], config=cfg,
-                videos=s.get("videos", {}), video_offset_s=s.get("video_offset_s", 0.0),
+                videos=s.get("videos", {}),
+                video_tracks={k: int(v) for k, v in s.get("video_tracks", {}).items()},
+                video_offset_s=s.get("video_offset_s", 0.0),
                 notes=s.get("notes", ""), result=result, path=path,
                 created=s.get("created", ""))
         return p

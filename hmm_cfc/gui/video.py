@@ -35,6 +35,8 @@ class VideoSyncWidget(QWidget):
         self.binned = None
         self.fps = 30.0
         self.videos: dict[str, str] = {}
+        self.video_tracks: dict[str, int] = {}   # key -> video stream (one per box in VideoFreeze files)
+        self._pending_track = 0
         self._duration_ms = 0
 
         self.player = QMediaPlayer(self)
@@ -119,6 +121,8 @@ class VideoSyncWidget(QWidget):
         self.slider.sliderMoved.connect(self.player.setPosition)
         self.player.positionChanged.connect(self._on_position)
         self.player.durationChanged.connect(self._on_duration)
+        self.player.mediaStatusChanged.connect(self._on_media_status)
+        self.player.tracksChanged.connect(self._apply_track)
         self.player.playbackStateChanged.connect(self._on_state_change)
         self.animal.currentTextChanged.connect(self._on_animal)
         self.bout_state.currentIndexChanged.connect(self._fill_bouts)
@@ -161,7 +165,7 @@ class VideoSyncWidget(QWidget):
         if self.binned is None or animal not in self.binned.columns:
             return
         if animal in self.videos:
-            self._load(self.videos[animal])
+            self._load(self.videos[animal], self.video_tracks.get(animal, 0))
         self._draw_timeline(animal)
         self._fill_bouts()
 
@@ -214,16 +218,34 @@ class VideoSyncWidget(QWidget):
         if not f:
             return
         self.videos[animal] = f
+        self.video_tracks.pop(animal, None)
         self._load(f)
 
-    def assign_video(self, animal: str, path: str):
+    def assign_video(self, animal: str, path: str, track: int = 0):
         self.videos[animal] = path
+        self.video_tracks[animal] = track
         if animal == self.animal.currentText():
-            self._load(path)
+            self._load(path, track)
 
-    def _load(self, path):
-        self.player.setSource(QUrl.fromLocalFile(path))
-        self.video_name.setText(Path(path).name)
+    def _load(self, path, track: int = 0):
+        self._pending_track = int(track)
+        url = QUrl.fromLocalFile(path)
+        if self.player.source() == url:
+            self._apply_track()
+        else:
+            self.player.setSource(url)
+        self.video_name.setText(Path(path).name + (f"  · 画面 {track + 1}（Box #{track + 1}）"
+                                                   if track else ""))
+
+    def _on_media_status(self, st):
+        if st in (QMediaPlayer.LoadedMedia, QMediaPlayer.BufferedMedia):
+            self._apply_track()
+
+    def _apply_track(self):
+        """Select the video stream of the current box (VideoFreeze stores one stream per box)."""
+        n = len(self.player.videoTracks())
+        if n > 1 and 0 <= self._pending_track < n and self.player.activeVideoTrack() != self._pending_track:
+            self.player.setActiveVideoTrack(self._pending_track)
 
     def toggle_play(self):
         if self.player.playbackState() == QMediaPlayer.PlayingState:

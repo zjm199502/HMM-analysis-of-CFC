@@ -1,5 +1,5 @@
 """HMM analysis of contextual fear conditioning motion index data."""
-__version__ = "1.1.1"
+__version__ = "1.2.0"
 
 # Runtime generation of the packaged app (Python version, bundled libraries, launcher).
 # Update patches only contain this package's own code, so a patch can only be applied to an

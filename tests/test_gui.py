@@ -7,6 +7,7 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 QtWidgets = pytest.importorskip("PySide6.QtWidgets")
+from PySide6 import QtCore  # noqa: E402
 
 from hmm_cfc.io import random_groups  # noqa: E402
 from hmm_cfc.project import Project  # noqa: E402
@@ -260,5 +261,39 @@ def test_embedding_highlight_animals(app, tmp_path):
     w.set_embed_highlight([])
     assert not any(a.isChecked() for a in acts)
     assert "highlighted" not in w.embed_fig.canvas.figure.axes[0].get_title("left")
+    w._dirty = False
+    w.close()
+
+
+def test_gui_import_raw_folder(app, tmp_path):
+    from hmm_cfc.gui.main_window import MainWindow
+    from hmm_cfc.gui.raw_import_dialog import RawImportDialog
+    from hmm_cfc.rawimport import scan_folder
+    from tests.vf_fixture import make_folder
+
+    root = make_folder(tmp_path / "raw")
+    dlg = RawImportDialog(scan_folder(root))
+    assert dlg.rec.rowCount() == 7
+    assert dlg.buttons.button(QtWidgets.QDialogButtonBox.Ok).isEnabled()
+    # typing a duplicate ID into the unnamed box blocks the import, a new one fixes it
+    row = next(r for r, b in enumerate(dlg.scan.boxes) if b.session == "WT_Male_Ctrl 1")
+    dlg.rec.cellWidget(row, 4).setCurrentText("1-1")
+    assert not dlg.buttons.button(QtWidgets.QDialogButtonBox.Ok).isEnabled()
+    dlg.rec.cellWidget(row, 4).setCurrentText("4-1")
+    assert dlg.buttons.button(QtWidgets.QDialogButtonBox.Ok).isEnabled()
+    for i in range(dlg.tag_list.count()):
+        if dlg.tag_list.item(i).text() in ("ctrl", "druga"):
+            dlg.tag_list.item(i).setCheckState(QtCore.Qt.Checked)
+    assert dlg.groups()["2-1"] == "druga"
+    dlg.accept()
+    assert dlg.project is not None and "4-1" in dlg.project.sessions["train"].columns
+
+    w = MainWindow()
+    assert w.import_raw_folder(str(root), show_dialog=False) is not None
+    p = w.project
+    assert list(p.sessions) == ["train", "context test"]
+    assert w.animal_table.rowCount() == 3
+    assert len(w.protocol.events) == 4
+    assert w.video.video_tracks["train | 1-2"] == 1
     w._dirty = False
     w.close()

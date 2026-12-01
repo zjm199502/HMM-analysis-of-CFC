@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
                                QDockWidget, QDoubleSpinBox, QFileDialog, QFormLayout,
                                QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
                                QLineEdit, QListWidget, QMainWindow, QMessageBox, QProgressBar,
-                               QPushButton, QScrollArea, QSpinBox, QSplitter, QTableWidget,
+                               QPushButton, QScrollArea, QSpinBox, QDialog, QSplitter, QTableWidget,
                                QTableWidgetItem, QTabWidget, QToolTip, QVBoxLayout, QWidget,
                                QFrame, QSizePolicy, QMenu, QToolButton)
 
@@ -510,6 +510,7 @@ class MainWindow(QMainWindow):
         act("项目另存为…", self.save_project_as, QKeySequence.SaveAs)
         m.addSeparator()
         tb.addSeparator()
+        act("导入原始数据文件夹…", self.import_raw_folder_dialog, QKeySequence("Ctrl+Shift+O"), True)
         act("添加实验日（motion index）…", self.import_data_dialog, None, True)
         act("导入 protocol…", self.protocol.load_protocol_dialog, None, True)
         act("导出结果（Excel + 图）…", self.export_dialog, QKeySequence("Ctrl+E"), True)
@@ -854,6 +855,47 @@ class MainWindow(QMainWindow):
                                     + ", ".join(missing[:20]))
 
     # ================================================================ data
+    def import_raw_folder_dialog(self):
+        d = QFileDialog.getExistingDirectory(self, "选择 VideoFreeze 原始数据文件夹（含 .raw/.txt/视频）")
+        if d:
+            self.import_raw_folder(d)
+
+    def import_raw_folder(self, folder, show_dialog: bool = True):
+        """Scan a folder of VideoFreeze output (.raw + .txt + video per recording, one
+        sub-folder per experiment day), let the user review the detected mapping and create
+        a new project from it."""
+        from ..rawimport import scan_folder
+        from .raw_import_dialog import RawImportDialog
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            scan = scan_folder(folder)
+        except Exception as e:  # noqa: BLE001
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, "无法读取文件夹", str(e))
+            return None
+        QApplication.restoreOverrideCursor()
+        if not scan.recordings:
+            QMessageBox.information(self, "没有找到原始数据", "\n".join(scan.warnings)
+                                    + "\n\n需要 VideoFreeze 导出的 .raw 文件（同名 .txt 报告和视频可选）。")
+            return None
+        dlg = RawImportDialog(scan, self)
+        if show_dialog and dlg.exec() != QDialog.Accepted:
+            return None
+        if not show_dialog:
+            dlg.accept()
+        if dlg.project is None or not self._maybe_save():
+            return None
+        p = dlg.project
+        self.project = p
+        self.name_edit.setText(p.name)
+        self._config_to_widgets(p.config)
+        self._refresh_all()
+        self._set_dirty()
+        n_vid = len(p.videos)
+        self.status.setText(f"已从原始数据创建项目：{len(p.sessions)} 个实验日、{len(p.animals)} 只动物、"
+                            f"{len(p.events)} 个 protocol 事件、{n_vid} 段视频。请检查分组后运行分析。")
+        return dlg
+
     def import_data_dialog(self):
         files, _ = QFileDialog.getOpenFileNames(self, "添加实验日（可多选）", "", DATA_FILTER)
         for f in files:
@@ -1021,6 +1063,7 @@ class MainWindow(QMainWindow):
         self.protocol.set_windows(self.project.windows, emit=False)
         binned = next(iter(binned.values()), None) if len(binned) == 1 else None
         self.video.videos = dict(self.project.videos)
+        self.video.video_tracks = dict(self.project.video_tracks)
         self.video.offset.blockSignals(True)
         self.video.offset.setValue(self.project.video_offset_s)
         self.video.offset.blockSignals(False)
@@ -1467,6 +1510,7 @@ class MainWindow(QMainWindow):
         if p.result is None or self._needs_rerun:
             p.config = self._config_from_widgets()
         p.videos = dict(self.video.videos)
+        p.video_tracks = {k: v for k, v in self.video.video_tracks.items() if k in p.videos}
         p.video_offset_s = self.video.offset.value()
 
     def save_project(self) -> bool:
@@ -1523,6 +1567,8 @@ class MainWindow(QMainWindow):
                 for u in e.mimeData().urls():  # several files = several experiment days
                     if Path(u.toLocalFile()).suffix.lower() in {".xlsx", ".xls", ".csv", ".txt", ".tsv"}:
                         self.import_data(u.toLocalFile())
+            elif Path(f).is_dir():
+                self.import_raw_folder(f)
             elif suf in {".mp4", ".avi", ".mov", ".wmv", ".mkv", ".m4v"}:
                 self.video.assign_video(self.video.animal.currentText(), f)
                 self.tabs.setCurrentWidget(self.video)
