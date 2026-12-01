@@ -47,6 +47,15 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: dist/HMM-CFC.app/Contents/MacOS/HMM-CFC --selftest
+      - name: Self-test update patch loading
+        env:
+          QT_QPA_PLATFORM: offscreen
+          HMM_CFC_SELFTEST_UMAP: "0"
+        run: |
+          python packaging/ci_fake_patch.py "$RUNNER_TEMP/updates"
+          HMM_CFC_UPDATES_DIR="$RUNNER_TEMP/updates" dist/HMM-CFC.app/Contents/MacOS/HMM-CFC --selftest | tee patch.log
+          grep -q "selftest version 99.0.0" patch.log
+          codesign --verify --deep --strict dist/HMM-CFC.app
       - name: Make .dmg
         run: |
           VERSION=$(python -c "import hmm_cfc; print(hmm_cfc.__version__)")
@@ -93,6 +102,19 @@ jobs:
           if (-not $p.WaitForExit(600000)) { $p.Kill(); Write-Error "selftest timed out"; exit 1 }
           Get-Content selftest.log
           if ($p.ExitCode -ne 0) { exit $p.ExitCode }
+      - name: Self-test update patch loading
+        shell: pwsh
+        run: |
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $env:HMM_CFC_SELFTEST_UMAP = "0"
+          $env:HMM_CFC_UPDATES_DIR = "$env:RUNNER_TEMP\updates"
+          $env:HMM_CFC_SELFTEST_LOG = "$PWD\patch.log"
+          python packaging/ci_fake_patch.py "$env:HMM_CFC_UPDATES_DIR"
+          $p = Start-Process -FilePath "dist\HMM-CFC\HMM-CFC.exe" -ArgumentList "--selftest" -PassThru
+          if (-not $p.WaitForExit(600000)) { $p.Kill(); Write-Error "selftest timed out"; exit 1 }
+          Get-Content patch.log
+          if ($p.ExitCode -ne 0) { exit $p.ExitCode }
+          if (-not (Select-String -Path patch.log -Pattern "selftest version 99.0.0" -Quiet)) { Write-Error "patch not loaded"; exit 1 }
       - name: Build installer (Inno Setup)
         shell: pwsh
         run: |

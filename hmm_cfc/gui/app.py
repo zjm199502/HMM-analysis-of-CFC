@@ -14,6 +14,8 @@ def selftest() -> int:
     from ..pipeline import AnalysisConfig, run_analysis
     from ..model import ModelConfig
     from ..protocol import Window
+    from .. import __version__
+    print(f"selftest version {__version__} patch={os.environ.get('HMM_CFC_PATCH_VERSION', '-')}")
     rng = np.random.default_rng(0)
     s = np.repeat(rng.integers(0, 3, 120), 30)
     df = pd.DataFrame({f"M{i}": rng.poisson(np.take([0.2, 15, 200], s)) for i in range(4)})
