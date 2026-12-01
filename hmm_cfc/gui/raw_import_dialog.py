@@ -49,7 +49,7 @@ class RawImportDialog(QDialog):
             f"<b>{scan.root}</b><br>找到 {len(scan.days)} 个实验日、{len(scan.recordings)} 个记录"
             f"（{len(scan.boxes)} 个 box）、{len(scan.animals)} 只动物；{n_vid} 个 box 有视频，"
             f"protocol 事件共 {n_ev} 个。请检查下面的识别结果，<b>橙色 = 推测，红色 = 重复，灰色 = 未识别</b>，"
-            "可直接修改动物 ID（下拉里优先列出当天缺少的动物）。")
+            "对不上的记录默认不勾选、不导入；确认后可改正动物 ID（下拉里优先列出当天缺少的动物）再勾选。")
         head.setWordWrap(True)
 
         self.tabs = QTabWidget()
