@@ -36,7 +36,7 @@ def test_scan_and_build(tmp_path):
     assert scan.days[1].events == []
     by = {(scan.day(b.day).name, b.session, b.box): b for b in scan.boxes}
     b = by[("train", "train_ctrl_1-1_1-2 1", 1)]
-    assert (b.animal, b.status, b.video_track) == ("1-2", OK, 1)
+    assert (b.animal, b.status, b.video_track) == ("1-2", OK, 0)   # reversed streams
     assert b.video.endswith("train_ctrl_1-1_1-2 1.wmv")
     assert "ctrl" in b.tags and "train" not in b.tags
     wt = by[("train", "WT_Male_Ctrl 1", 0)]
@@ -52,7 +52,8 @@ def test_scan_and_build(tmp_path):
     assert proj.sessions["train"].shape[0] == 120 * 30
     assert proj.groups == {"1-1": "ctrl", "1-2": "ctrl", "2-1": "druga"}
     assert {e.session for e in proj.events} == {"train"} and len(proj.events) == 4
-    assert proj.video_tracks["train | 1-2"] == 1
+    assert proj.video_tracks["train | 1-2"] == 0
+    assert proj.video_tracks["train | 1-1"] == 1
     assert "VF冻结%·train" in proj.custom_columns
 
     # a duplicated ID is flagged and blocks the import until fixed

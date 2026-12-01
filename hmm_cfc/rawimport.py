@@ -282,9 +282,11 @@ def scan_folder(root: str | Path, max_depth: int = 4) -> FolderScan:
         tags = [t.lower() for t in _tokens(exp) if t not in id_set
                 and not DASH_ID.fullmatch(t) and t.lower() not in day_words
                 and t.lower() not in STOP_WORDS and not re.fullmatch(r"\d+", t)]
+        # VideoFreeze writes the box videos in reverse order: the last stream is Box #1
+        # (checked against the motion index on all two-box recordings of the example data)
         for b in range(rec.n_boxes):
             e = BoxEntry(day=day_of[raw], raw_path=raw, box=b, box_name=rec.box_names[b],
-                         experiment=exp, video=video, video_track=b, n_frames=rec.n_frames,
+                         experiment=exp, video=video, video_track=rec.n_boxes - 1 - b, n_frames=rec.n_frames,
                          fps=rec.fps, tags=list(dict.fromkeys(tags)))
             rb = rep["boxes"][b] if b < len(rep["boxes"]) else {}
             e.report_group = rb.get("group", "")

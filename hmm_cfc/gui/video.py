@@ -61,11 +61,14 @@ class VideoSyncWidget(QWidget):
         self.time_label = QLabel("00:00.00 / 00:00.00")
         self.state_label = QLabel("状态：–")
         self.state_label.setStyleSheet("font-size: 16px; font-weight: bold; padding: 4px;")
+        self.track = QComboBox()   # video stream (multi-box VideoFreeze files have one per box)
+        self.track.setToolTip("多 box 的 VideoFreeze 视频每个 box 是一路画面；如果画面里不是这只动物，可在这里切换")
+        self.track.setVisible(False)
         self.video_name = QLabel("未载入视频")
         self.video_name.setStyleSheet("color: gray;")
 
         top = QHBoxLayout()
-        for w in (QLabel("动物："), self.animal, self.btn_open, QLabel("视频偏移："), self.offset):
+        for w in (QLabel("动物："), self.animal, self.btn_open, self.track, QLabel("视频偏移："), self.offset):
             top.addWidget(w)
         top.addStretch()
         transport = QHBoxLayout()
@@ -123,6 +126,7 @@ class VideoSyncWidget(QWidget):
         self.player.durationChanged.connect(self._on_duration)
         self.player.mediaStatusChanged.connect(self._on_media_status)
         self.player.tracksChanged.connect(self._apply_track)
+        self.track.activated.connect(self._on_track_chosen)
         self.player.playbackStateChanged.connect(self._on_state_change)
         self.animal.currentTextChanged.connect(self._on_animal)
         self.bout_state.currentIndexChanged.connect(self._fill_bouts)
@@ -234,8 +238,7 @@ class VideoSyncWidget(QWidget):
             self._apply_track()
         else:
             self.player.setSource(url)
-        self.video_name.setText(Path(path).name + (f"  · 画面 {track + 1}（Box #{track + 1}）"
-                                                   if track else ""))
+        self.video_name.setText(Path(path).name)
 
     def _on_media_status(self, st):
         if st in (QMediaPlayer.LoadedMedia, QMediaPlayer.BufferedMedia):
@@ -244,8 +247,21 @@ class VideoSyncWidget(QWidget):
     def _apply_track(self):
         """Select the video stream of the current box (VideoFreeze stores one stream per box)."""
         n = len(self.player.videoTracks())
+        self.track.blockSignals(True)
+        self.track.clear()
+        self.track.addItems([f"画面 {i + 1}" for i in range(n)])
+        self.track.setCurrentIndex(min(max(self._pending_track, 0), max(n - 1, 0)))
+        self.track.setVisible(n > 1)
+        self.track.blockSignals(False)
         if n > 1 and 0 <= self._pending_track < n and self.player.activeVideoTrack() != self._pending_track:
             self.player.setActiveVideoTrack(self._pending_track)
+
+    def _on_track_chosen(self, i):
+        animal = self.animal.currentText()
+        if animal in self.videos:
+            self.video_tracks[animal] = i
+        self._pending_track = i
+        self._apply_track()
 
     def toggle_play(self):
         if self.player.playbackState() == QMediaPlayer.PlayingState:
