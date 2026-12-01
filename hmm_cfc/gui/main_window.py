@@ -899,7 +899,9 @@ class MainWindow(QMainWindow):
         return dlg
 
     def import_videos_dialog(self):
-        from .bgsub_dialog import VIDEO_FILTER
+        from .bgsub_dialog import VIDEO_FILTER, ensure_decoder
+        if not ensure_decoder(self):
+            return
         files, _ = QFileDialog.getOpenFileNames(self, "选择视频（每段视频一个实验日的若干动物，可多选）", "",
                                                 VIDEO_FILTER)
         if files:

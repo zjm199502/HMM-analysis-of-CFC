@@ -319,7 +319,9 @@ class RawImportDialog(QDialog):
 
     def edit_bgsub(self):
         from ..bgsub import BgSubParams
-        from .bgsub_dialog import BgSubPreviewDialog
+        from .bgsub_dialog import BgSubPreviewDialog, ensure_decoder
+        if not ensure_decoder(self):
+            return
         vids, seen = [], set()
         for b in self.scan.boxes:
             if b.include and b.video and (b.video, b.video_track) not in seen:
@@ -338,7 +340,9 @@ class RawImportDialog(QDialog):
         if self.use_bgsub():
             from ..bgsub import BgSubParams
             from ..rawimport import boxes_without_video, compute_video_motion
-            from .bgsub_dialog import run_with_progress
+            from .bgsub_dialog import ensure_decoder, run_with_progress
+            if not ensure_decoder(self):
+                return
             if self.scan.validate():
                 QMessageBox.warning(self, "无法创建项目", "\n".join(self.scan.validate()))
                 return

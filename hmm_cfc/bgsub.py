@@ -100,11 +100,16 @@ class VideoMotion:
 
 
 # ------------------------------------------------------------------ decoding
+def decoder_available() -> bool:
+    """PyAV is importable: bundled, pip-installed, or downloaded once (see ``components``)."""
+    from .components import available
+    return available("av")
+
+
 def _av():
-    try:
-        import av  # noqa: PLC0415
-    except ImportError as e:  # pragma: no cover - packaged app always has it
-        raise RuntimeError("需要 PyAV（pip install av）才能读取视频") from e
+    if not decoder_available():
+        raise RuntimeError("需要先下载视频解码组件（PyAV）才能读取视频")
+    import av  # noqa: PLC0415
     return av
 
 

@@ -1,7 +1,9 @@
 name: auto release
-# When a change merged into main raises the version in hmm_cfc/__init__.py, build the
-# installers and the update patch and publish release vX.Y.Z automatically (no manual tag).
-# Installed apps then pick it up through their update check.
+# When a change merged into main raises the version in hmm_cfc/__init__.py, publish release
+# vX.Y.Z with the update patch only (hmm_cfc package zip + update.json); installed apps pick
+# it up through their update check. Full installers are not rebuilt (Alice, 2026-12-01):
+# run "build desktop app" by hand (workflow_dispatch, or push a release/* branch) when an
+# installer is really needed, e.g. after RUNTIME changes.
 permissions:
   contents: write
 on:
@@ -9,10 +11,8 @@ on:
     branches: [main]
 
 jobs:
-  check:
+  release:
     runs-on: ubuntu-latest
-    outputs:
-      tag: ${{ steps.v.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
       - id: v
@@ -25,11 +25,29 @@ jobs:
           else
             echo "New version $TAG"; echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           fi
-
-  release:
-    needs: check
-    if: needs.check.outputs.tag != ''
-    uses: ./.github/workflows/build.yml
-    with:
-      tag: ${{ needs.check.outputs.tag }}
-    secrets: inherit
+      - name: Patch must fit the installed apps
+        if: steps.v.outputs.tag != ''
+        run: |
+          RT=$(python3 -c "import hmm_cfc; print(hmm_cfc.RUNTIME)")
+          PREV=$(git show HEAD~1:hmm_cfc/__init__.py | sed -n 's/^RUNTIME = \([0-9]*\)/\1/p')
+          echo "runtime $RT (previous commit: $PREV)"
+          if [ -n "$PREV" ] && [ "$RT" != "$PREV" ]; then
+            echo "::error::RUNTIME changed: installed apps cannot use a patch; build installers with 'build desktop app' instead"; exit 1
+          fi
+      - uses: actions/setup-python@v5
+        if: steps.v.outputs.tag != ''
+        with:
+          python-version: "3.11"
+      - name: Build update patch (hmm_cfc package + update.json)
+        if: steps.v.outputs.tag != ''
+        run: python packaging/make_patch.py assets
+      - name: Publish GitHub release (patch only)
+        if: steps.v.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.v.outputs.tag }}
+        run: |
+          ls -l assets
+          NOTES=packaging/release_notes/${TAG}.md
+          [ -f "$NOTES" ] || NOTES=/dev/null
+          gh release create "$TAG" assets/* --target "$GITHUB_SHA" --title "HMM-CFC ${TAG}" --notes-file "$NOTES"

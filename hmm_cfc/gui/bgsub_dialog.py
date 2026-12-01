@@ -246,11 +246,29 @@ class _Job(QThread):
             self.failed.emit(f"{e}\n\n{traceback.format_exc()}")
 
 
+def ensure_decoder(parent) -> bool:
+    """Make sure the video decoder (PyAV) can be imported; offer to download it once."""
+    from .. import components
+    from ..bgsub import decoder_available
+    if decoder_available():
+        return True
+    if QMessageBox.question(
+            parent, "需要视频解码组件",
+            "背景差分需要读取视频，需要先下载视频解码组件（PyAV / FFmpeg，约 20–30 MB，只需下载一次，"
+            "来自 Python 官方软件源 PyPI）。现在下载吗？") != QMessageBox.Yes:
+        return False
+    res = run_with_progress(parent, "正在下载视频解码组件…",
+                            lambda prog, cancelled: components.install("av", prog, cancelled))
+    if res is None:
+        return False
+    return decoder_available()
+
+
 def run_with_progress(parent, title: str, fn):
     """Run ``fn(progress, cancelled)`` in a thread behind a modal progress dialog.
     Returns the result, or None if cancelled / failed (failures are shown)."""
     dlg = QProgressDialog(title, "取消", 0, 1000, parent)
-    dlg.setWindowTitle("背景差分")
+    dlg.setWindowTitle("请稍候")
     dlg.setWindowModality(Qt.WindowModal)
     dlg.setMinimumDuration(0)
     dlg.setAutoClose(False)

@@ -44,6 +44,8 @@ hmm-cfc-gui
 比背景暗出阈值（默认 35）的像素为小鼠，忽略底部 20%（栅格），开运算去噪后取最大连通块；
 每帧运动指数 = 小鼠区域内前后两帧灰度变化 > 25 的像素数。“参数与预览”可调整参数并查看检测效果。
 命令行：`python -m hmm_cfc.bgsub video.wmv out.csv` 输出每帧特征。
+读取视频用 PyAV（FFmpeg）。更新补丁不能带编译库，所以软件第一次使用背景差分时会提示从 PyPI 下载
+PyAV（约 20–30 MB，校验 SHA-256 后解压到用户数据文件夹的 `components/`），只需一次（`hmm_cfc/components.py`）。
 
 在示例数据（4 天、11 只、39 段记录）上：与 VideoFreeze 运动指数按 1 秒平滑后的相关 r = 0.79–0.95（按天平均）；
 K = 4 HMM 的冻结状态与 VideoFreeze 冻结（逐秒）的一致性 kappa = 0.54（用 VideoFreeze 运动指数跑同样的 HMM 为 0.48），
@@ -51,7 +53,11 @@ K = 4 HMM 的冻结状态与 VideoFreeze 冻结（逐秒）的一致性 kappa = 
 
 ### 下载安装
 
-在 [Releases](https://github.com/zjm199502/HMM-analysis-of-CFC/releases) 页面下载最新版本：
+从 1.3.0 起，新版本只以补丁形式发布（合并到 main 且版本号提高时自动发布，见 `auto-release.yml`），
+不再每次构建安装包；新安装请下载最近一个带安装包的版本（1.2.2），打开后在软件内更新。需要新安装包时
+（例如 `RUNTIME` 变化）手动运行 “build desktop app” 工作流。
+
+在 [Releases](https://github.com/zjm199502/HMM-analysis-of-CFC/releases) 页面下载：
 
 - **Windows 10/11（64 位）**：`HMM-CFC-…-Windows-x64-Setup.exe`，双击后一路"下一步"，无需管理员权限，自动创建开始菜单和桌面快捷方式。若出现"Windows 已保护你的电脑"，点"更多信息 → 仍要运行"。
 - **macOS（M1–M4 芯片）**：`HMM-CFC-…-macOS-arm64.dmg`，打开后把 HMM-CFC 拖到"应用程序"。软件没有 Apple 签名，第一次打开时在"应用程序"里按住 Control 点按 HMM-CFC →"打开"；仍被拦截时到"系统设置 → 隐私与安全性"点"仍要打开"。
