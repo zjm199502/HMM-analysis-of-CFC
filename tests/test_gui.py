@@ -178,7 +178,8 @@ def test_gui_custom_columns_embedding_help(app, tmp_path, monkeypatch):
     # importing a group table with extra columns adds them as custom columns
     gt = tmp_path / "groups.csv"
     gt.write_text("animal,group,年龄\n" + "\n".join(f"{a},{'A' if i < 4 else 'B'},{8 + i}"
-                                                   for i, a in enumerate(animals)))
+                                                   for i, a in enumerate(animals)),
+                  encoding="utf-8")
     from hmm_cfc.io import load_animal_table
     g, extra = load_animal_table(gt)
     assert g[animals[5]] == "B" and extra["年龄"][animals[0]] == "8"

@@ -92,7 +92,15 @@ def load_animal_table(path: str | Path) -> tuple[dict[str, str], dict[str, dict[
 
     Returns ``(groups, extra)`` where ``extra`` is {column name: {animal: value}}."""
     path = Path(path)
-    g = pd.read_excel(path) if path.suffix.lower() in {".xlsx", ".xls", ".xlsm"} else pd.read_csv(path)
+    if path.suffix.lower() in {".xlsx", ".xls", ".xlsm"}:
+        g = pd.read_excel(path)
+    else:  # CSV saved by Excel on Chinese Windows is often GBK, elsewhere UTF-8
+        for enc in ("utf-8-sig", "gbk", "latin-1"):
+            try:
+                g = pd.read_csv(path, encoding=enc)
+                break
+            except UnicodeDecodeError:
+                continue
     if g.shape[1] < 2:
         raise ValueError("Group file needs two columns: animal ID and group name")
     ids = [str(a).strip() for a in g.iloc[:, 0]]
