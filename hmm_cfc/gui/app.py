@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import multiprocessing
+import os
 import sys
 
 
@@ -20,6 +21,12 @@ def selftest() -> int:
                                                         windows=[Window("A", 0, 60)]),
                        {"M0": "a", "M1": "a", "M2": "b", "M3": "b"})
     print(f"selftest ok: K={res.n_states}, windows={len(res.window_metrics)} rows")
+    from .. import embedding
+    emb = embedding.embed_bins(res, "PCA")
+    print(f"selftest pca ok: {emb.coords.shape}")
+    if os.environ.get("HMM_CFC_SELFTEST_UMAP", "1") != "0":
+        emb = embedding.embed_bins(res, "UMAP", max_points=400)
+        print(f"selftest umap ok: {emb.coords.shape}")
     from PySide6.QtWidgets import QApplication
     from .main_window import MainWindow
     app = QApplication.instance() or QApplication([])
@@ -30,10 +37,22 @@ def selftest() -> int:
     return 0
 
 
+def _numba_cache_dir():
+    """numba (used by UMAP) caches compiled code; the app folder is read-only on macOS."""
+    if "NUMBA_CACHE_DIR" not in os.environ:
+        try:
+            from ..updater import data_dir
+            d = data_dir() / "numba_cache"
+            d.mkdir(parents=True, exist_ok=True)
+            os.environ["NUMBA_CACHE_DIR"] = str(d)
+        except OSError:
+            pass
+
+
 def main(argv=None) -> int:
     multiprocessing.freeze_support()  # needed for parallel fitting in the packaged app
+    _numba_cache_dir()
     if "--selftest" in (sys.argv if argv is None else argv):
-        import os
         log = os.environ.get("HMM_CFC_SELFTEST_LOG")
         if log:  # windowed builds have no console; write the result to a file instead
             sys.stdout = sys.stderr = open(log, "w", encoding="utf-8")
@@ -65,6 +84,10 @@ def main(argv=None) -> int:
         app.setWindowIcon(QIcon(str(icon)))
     w = MainWindow()
     w.show()
+    from .update_dialog import auto_check_disabled
+    if w.auto_update_enabled() and not auto_check_disabled():
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(2000, lambda: w.check_updates(silent=True))
     for a in argv[1:]:  # open a project or data file passed on the command line
         if a.endswith(".hmmcfc"):
             w.open_project(a)

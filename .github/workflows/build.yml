@@ -32,6 +32,9 @@ jobs:
             --osx-bundle-identifier org.hmmcfc.app \
             --icon packaging/icon.icns \
             --add-data "hmm_cfc/assets:hmm_cfc/assets" \
+            --additional-hooks-dir packaging/hooks \
+            --collect-submodules umap --collect-submodules pynndescent \
+            --hidden-import patch_loader \
             --collect-submodules hmmlearn \
             --collect-submodules sklearn.utils \
             --hidden-import scipy.special._cdflib \
@@ -74,6 +77,9 @@ jobs:
           pyinstaller --noconfirm --windowed --name "HMM-CFC" \
             --icon packaging/icon.ico \
             --add-data "hmm_cfc/assets;hmm_cfc/assets" \
+            --additional-hooks-dir packaging/hooks \
+            --collect-submodules umap --collect-submodules pynndescent \
+            --hidden-import patch_loader \
             --collect-submodules hmmlearn \
             --collect-submodules sklearn.utils \
             --hidden-import scipy.special._cdflib \
@@ -112,6 +118,16 @@ jobs:
         with:
           path: assets
           merge-multiple: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build update patch (hmm_cfc package + update.json)
+        run: |
+          VERSION=$(python -c "import hmm_cfc; print(hmm_cfc.__version__)")
+          if [ "v$VERSION" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match hmm_cfc.__version__ $VERSION"; exit 1
+          fi
+          python packaging/make_patch.py assets
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}

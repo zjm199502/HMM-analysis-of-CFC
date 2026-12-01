@@ -354,3 +354,48 @@ def plot_group_transitions(metrics: pd.DataFrame, groups: dict[str, str] | None,
     axes[0].set_ylabel("From")
     fig.colorbar(im, ax=list(axes), fraction=0.03, pad=0.02, label="P(transition)")
     return fig
+
+
+def plot_embedding(emb, title: str = "", state_palette: bool = False) -> Figure:
+    """Scatter plot of a 2-D embedding (see ``embedding.py``), one colour per label.
+
+    ``state_palette``: colour labels with the HMM state colours (labels = state names in
+    ``emb.label_order``) instead of the group colours. Each scatter artist carries
+    ``hmm_keys`` / ``hmm_times`` so the GUI can tell which point was clicked."""
+    fig = Figure(figsize=(6.4, 5.0), layout="constrained")
+    ax = fig.add_subplot()
+    order = emb.label_order or sorted(set(emb.labels))
+    labels = np.asarray(emb.labels, dtype=object)
+    if state_palette:
+        cols = state_colors(len(order))
+    else:
+        cols = [GROUP_COLORS[i % len(GROUP_COLORS)] if lab != "（未填写）" else "#B0B0B0"
+                for i, lab in enumerate(order)]
+    many = len(labels) > 1500
+    for lab, c in zip(order, cols):
+        m = labels == lab
+        if not m.any():
+            continue
+        sc = ax.scatter(emb.coords[m, 0], emb.coords[m, 1], s=4 if many else 36, color=c,
+                        alpha=0.45 if many else 0.85, linewidths=0 if many else 0.5,
+                        edgecolors="white", label=f"{lab} (n={int(m.sum())})",
+                        picker=True, pickradius=4 if many else 6)
+        sc.hmm_keys = [k for k, mm in zip(emb.keys, m) if mm]
+        sc.hmm_times = np.asarray(emb.times)[m]
+        if emb.kind == "animals" and len(labels) <= 60:
+            for (x, y), k in zip(emb.coords[m], sc.hmm_keys):
+                ax.annotate(str(k).split(" | ")[-1], (x, y), textcoords="offset points",
+                            xytext=(4, 3), fontsize=6, color="#555")
+    if emb.method == "PCA" and emb.explained:
+        ax.set_xlabel(f"PC1 ({emb.explained[0] * 100:.1f}% variance)")
+        ax.set_ylabel(f"PC2 ({emb.explained[1] * 100:.1f}% variance)")
+    else:
+        ax.set_xlabel(f"{emb.method} 1")
+        ax.set_ylabel(f"{emb.method} 2")
+    leg = ax.legend(frameon=False, loc="best", markerscale=3 if many else 1)
+    for h in leg.legend_handles:
+        h.set_alpha(1)
+    ax.spines[["top", "right"]].set_visible(False)
+    sub = f"{len(labels)} of {emb.n_total} points" if emb.n_total > len(labels) else f"{len(labels)} points"
+    ax.set_title((title + "  " if title else "") + f"[{sub}]", fontsize=9, loc="left")
+    return fig

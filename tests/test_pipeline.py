@@ -123,3 +123,23 @@ def test_default_is_four_states():
     res = run_analysis(df, AnalysisConfig(model=ModelConfig(n_restarts=2, n_jobs=1)))
     assert res.n_states == 4 and res.selection is None
     assert res.names == ["Freezing", "Low activity", "Moderate activity", "High activity"]
+
+
+def test_embedding_pca_and_animals():
+    from hmm_cfc import embedding
+    from hmm_cfc.pipeline import AnalysisConfig, run_analysis
+    from hmm_cfc.model import ModelConfig
+    df, _ = synthetic_motion(6, 120)
+    res = run_analysis(df, AnalysisConfig(model=ModelConfig(n_restarts=2)))
+    emb = embedding.embed_bins(res, "PCA", context_s=5)
+    assert emb.coords.shape == (sum(res.lengths), 2)
+    assert set(emb.labels) <= set(res.names) and 0 < sum(emb.explained) <= 1
+    small = embedding.embed_bins(res, "PCA", max_points=100)
+    assert len(small.labels) == 100 and small.n_total == sum(res.lengths)
+    a = embedding.embed_animals(res.metrics, {k: "A" for k in res.animals[:3]})
+    assert a.coords.shape == (6, 2) and a.labels.count("A") == 3
+    b = embedding.relabel(a, ["x"] * 6)
+    assert b.label_order == ["x"] and (b.coords == a.coords).all()
+    from hmm_cfc import plots
+    plots.plot_embedding(emb, "t", state_palette=True)
+    plots.plot_embedding(a)

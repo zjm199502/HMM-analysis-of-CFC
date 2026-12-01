@@ -4,7 +4,7 @@ analysis and keep adjusting it.
 The file is a zip archive containing:
 
 * ``project.json``  – settings: experiment days (name + source file), analysis parameters,
-  included animals, groups, protocol events, analysis windows, video paths/offset, notes
+  included animals, groups, custom animal-table columns, protocol events, analysis windows, video paths/offset, notes
 * ``data_00.csv``, ``data_01.csv``, … – a copy of each day's motion index table (so the
   project still opens if the original Excel files move). Old single-file projects
   (``data.csv``) still open.
@@ -40,6 +40,8 @@ class Project:
     source_files: dict[str, str] = field(default_factory=dict)        # day name -> file name
     included: list[str] = field(default_factory=list)
     groups: dict[str, str] = field(default_factory=dict)
+    custom_columns: list[str] = field(default_factory=list)            # extra animal-table columns
+    animal_info: dict[str, dict[str, str]] = field(default_factory=dict)  # animal -> {column: value}
     events: list[Window] = field(default_factory=list)
     windows: list[Window] = field(default_factory=list)
     config: AnalysisConfig = field(default_factory=AnalysisConfig)
@@ -66,6 +68,12 @@ class Project:
     @property
     def multi_day(self) -> bool:
         return len(self.sessions) > 1
+
+    def column_values(self, column: str) -> dict[str, str]:
+        """{animal: value} for "分组" (the group) or one of the custom columns."""
+        if column in ("group", "分组"):
+            return dict(self.groups)
+        return {a: d[column] for a, d in self.animal_info.items() if d.get(column)}
 
     def analysis_data(self) -> dict[str, pd.DataFrame]:
         """{day: table restricted to included animals}, ready for ``run_analysis``."""
@@ -123,6 +131,10 @@ class Project:
                           "data": f"data_{i:02d}.csv"} for i, n in enumerate(self.sessions)],
             "included": self.included,
             "groups": self.groups,
+            "custom_columns": self.custom_columns,
+            "animal_info": {a: {c: v for c, v in d.items() if v and c in self.custom_columns}
+                            for a, d in self.animal_info.items()
+                            if any(v and c in self.custom_columns for c, v in d.items())},
             "events": [e.to_dict() for e in self.events],
             "windows": [w.to_dict() for w in self.windows],
             "preprocess": asdict(cfg.pre),
@@ -181,6 +193,9 @@ class Project:
         )
         p = cls(name=s.get("name", path.stem), sessions=sessions, source_files=sources,
                 included=s.get("included", []), groups=s.get("groups", {}),
+                custom_columns=list(s.get("custom_columns", [])),
+                animal_info={str(a): {str(c): str(v) for c, v in d.items()}
+                             for a, d in s.get("animal_info", {}).items()},
                 events=[Window(**_known(Window, e)) for e in s.get("events", [])],
                 windows=[Window(**_known(Window, w)) for w in s.get("windows", [])], config=cfg,
                 videos=s.get("videos", {}), video_offset_s=s.get("video_offset_s", 0.0),
