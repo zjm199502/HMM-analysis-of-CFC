@@ -294,6 +294,6 @@ def test_gui_import_raw_folder(app, tmp_path):
     assert list(p.sessions) == ["train", "context test"]
     assert w.animal_table.rowCount() == 3
     assert len(w.protocol.events) == 4
-    assert w.video.video_tracks["train | 1-2"] == 1
+    assert w.video.video_tracks["train | 1-2"] == 0
     w._dirty = False
     w.close()

@@ -7,8 +7,8 @@ A VideoFreeze 2.x run writes, next to each other and with the same base name:
   timings) and then the motion index of every frame, box after box (int32).
 * ``<name>.txt`` – printed report: header plus, per box, group / animal fields and the
   freezing summary (average motion, freeze episodes, time and % freezing).
-* ``<name>.wmv`` – the video; with several boxes every box is a separate video stream
-  (track 0 = Box #1, track 1 = Box #2, …).
+* ``<name>.wmv`` – the video; with several boxes every box is a separate video stream, in
+  reverse box order (with two boxes: stream 0 = Box #2, stream 1 = Box #1).
 * optionally a ``.csv`` component report (named analysis periods such as "CUE 1").
 
 Only the parts needed for analysis are decoded; everything is read-only.
