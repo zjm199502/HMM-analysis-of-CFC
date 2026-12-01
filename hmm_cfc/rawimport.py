@@ -320,6 +320,11 @@ def scan_folder(root: str | Path, max_depth: int = 4) -> FolderScan:
             if b.status == MISSING:
                 b.include = False
     scan.refresh_status()
+    # anything that does not match up is left out by default (the user can tick it back in):
+    # the same ID twice on one day, and recordings whose file name and experiment name disagree
+    for b in scan.boxes:
+        if b.status == DUP or b.source.startswith("文件名"):
+            b.include = False
     return scan
 
 

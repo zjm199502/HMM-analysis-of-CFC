@@ -82,5 +82,18 @@ def test_renamed_file_wins_over_experiment_name(tmp_path):
     ids = {(b.session, b.box): (b.animal, b.status) for b in scan.boxes}
     assert ids[("3-2 3-3 1", 0)] == ("3-2", "guess")
     assert ids[("3-2 3-3 1", 1)] == ("3-3", "guess")
+    assert not any(b.include for b in scan.boxes if b.session == "3-2 3-3 1")  # left out by default
     assert scan.validate() == []
     assert any("不一致" in n for n in scan.days[0].notes)
+
+
+def test_duplicates_left_out_by_default(tmp_path):
+    day = tmp_path / "raw" / "20240101 train"
+    day.mkdir(parents=True)
+    m = np.zeros((2, 90))
+    write_raw(day / "a_1-1_1-2 1.raw", "a_1-1&1-2", m)
+    write_raw(day / "b_1-2 1.raw", "b_1-2", m[:1])
+    scan = scan_folder(tmp_path / "raw")
+    inc = {(b.session, b.box): b.include for b in scan.boxes}
+    assert inc == {("a_1-1_1-2 1", 0): True, ("a_1-1_1-2 1", 1): False, ("b_1-2 1", 0): False}
+    assert scan.validate() == []
