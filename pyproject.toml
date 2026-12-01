@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hmm-cfc"
-version = "1.0.0"
+version = "1.1.0"
 description = "Hidden Markov model analysis of motion index data from contextual fear conditioning (Med Associates VideoFreeze)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -16,6 +16,8 @@ dependencies = [
   "matplotlib>=3.7",
   "openpyxl>=3.1",
   "joblib>=1.2",
+  "umap-learn>=0.5",
+  "certifi",
 ]
 
 [project.optional-dependencies]

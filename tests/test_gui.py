@@ -8,6 +8,7 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 QtWidgets = pytest.importorskip("PySide6.QtWidgets")
 
+from hmm_cfc.io import random_groups  # noqa: E402
 from hmm_cfc.project import Project  # noqa: E402
 from tests.test_pipeline import synthetic_motion  # noqa: E402
 
@@ -44,7 +45,7 @@ def test_gui_end_to_end(app, tmp_path):
     w.protocol._on_span(0, 60)       # simulate two mouse drags on the preview
     w.protocol._on_span(60, 120)
     assert [x.name for x in w.protocol.windows] == ["Window 1", "Window 2"]
-    w.random_split()
+    w._apply_groups(random_groups(w.project.animals, 2, seed=0))
     assert w.k.value() == 4 and not w.auto_k.isChecked()
 
     w.run_analysis()
@@ -102,7 +103,7 @@ def test_gui_multiday_templates_linking(app, tmp_path):
     w.protocol.apply_template(new)
     w.protocol.add_full_window()                        # applies to every day
     assert len(w.protocol.windows) == 7
-    w.random_split()
+    w._apply_groups(random_groups(w.project.animals, 2, seed=0))
 
     w.run_analysis()
     while w.worker.isRunning():
@@ -142,5 +143,87 @@ def test_gui_multiday_templates_linking(app, tmp_path):
     p = Project.load(path)
     assert list(p.sessions) == ["Training", "Test"]
     assert p.result.sessions == ["Training", "Test"]
+    w._dirty = False
+    w.close()
+
+
+def test_gui_custom_columns_embedding_help(app, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    from hmm_cfc.gui.main_window import MainWindow
+    from hmm_cfc.gui.method_info import METHOD_HTML
+
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.Yes)
+    shown = []
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: shown.append(a))
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: shown.append(a))
+    df, _ = synthetic_motion(8, 120, seed=3)
+    f = tmp_path / "d.csv"
+    df.to_csv(f, header=False, index=False)
+    w = MainWindow()
+    assert not hasattr(w, "random_split") and not hasattr(w, "n_groups")
+    w.restarts.setValue(2)
+    w.import_data(str(f))
+
+    # custom columns: add, fill, rename, use as groups
+    assert w.add_column("性别") == "性别"
+    assert w.add_column("性别") is None             # duplicate refused
+    assert w.animal_table.columnCount() == 3
+    for r in range(w.animal_table.rowCount()):
+        w.animal_table.item(r, 2).setText("M" if r % 2 else "F")
+    animals = w.project.animals
+    assert w.project.animal_info[animals[1]]["性别"] == "M"
+    w.use_column_as_groups(2)
+    assert w.project.groups[animals[0]] == "F"
+
+    # importing a group table with extra columns adds them as custom columns
+    gt = tmp_path / "groups.csv"
+    gt.write_text("animal,group,年龄\n" + "\n".join(f"{a},{'A' if i < 4 else 'B'},{8 + i}"
+                                                   for i, a in enumerate(animals)),
+                  encoding="utf-8")
+    from hmm_cfc.io import load_animal_table
+    g, extra = load_animal_table(gt)
+    assert g[animals[5]] == "B" and extra["年龄"][animals[0]] == "8"
+
+    w.run_analysis()
+    while w.worker.isRunning():
+        pump(app, 0.2)
+    pump(app, 0.5)
+    assert w.project.result is not None
+
+    # PCA of time bins is drawn automatically; animal view colours by a custom column
+    w.tabs.setCurrentIndex(w.tabs.count() - 3)
+    assert w._embed_last is not None and w._embed_last.kind == "bins"
+    w.embed_kind.setCurrentIndex(1)
+    pump(app, 0.2)
+    assert w._embed_last.kind == "animals" and len(w._embed_last.keys) == 8
+    w.embed_color.setCurrentText("性别")
+    pump(app, 0.1)
+    assert set(w._embed_last.labels) == {"F", "M"}
+    # UMAP only on request, computed in the background
+    w.embed_method.setCurrentText("UMAP")
+    from hmm_cfc import embedding
+    if embedding.umap_available():
+        w._draw_embedding(force=True)
+        t = time.time()
+        while w._embed_worker.isRunning() and time.time() - t < 300:
+            pump(app, 0.2)
+        pump(app, 0.3)
+        assert w._embed_last.method == "UMAP" and w.embed_btn.isEnabled()
+
+    # saved in the project file
+    path = tmp_path / "cols.hmmcfc"
+    w.project.path = path
+    assert w.save_project()
+    p = Project.load(path)
+    assert p.custom_columns == ["性别"]
+    assert p.animal_info[animals[1]] == {"性别": "M"}
+    w.remove_column(2)
+    assert w.project.custom_columns == [] and w.animal_table.columnCount() == 2
+
+    assert "BIC" in METHOD_HTML and "UMAP" in METHOD_HTML
+    menus = [a.text() for a in w.menuBar().actions()]
+    help_menu = w.menuBar().actions()[menus.index("帮助")].menu()
+    texts = [a.text() for a in help_menu.actions()]
+    assert "检查更新…" in texts and "分类方法介绍…" in texts and "启动时自动检查更新" in texts
     w._dirty = False
     w.close()

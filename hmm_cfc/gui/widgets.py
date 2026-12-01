@@ -24,6 +24,7 @@ class FigurePanel(QWidget):
         self._toolbar = None
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
+        self._placeholder_text = placeholder
         self._placeholder = QLabel(placeholder)
         self._placeholder.setAlignment(Qt.AlignCenter)
         self._placeholder.setStyleSheet("color: gray; font-size: 14px;")
@@ -38,7 +39,9 @@ class FigurePanel(QWidget):
             self._toolbar.deleteLater()
             self._toolbar = None
         if fig is None:
-            self._placeholder = QLabel(self._placeholder.text() if self._placeholder else "")
+            self._placeholder = QLabel(self._placeholder_text)
+            self._placeholder.setAlignment(Qt.AlignCenter)
+            self._placeholder.setStyleSheet("color: gray; font-size: 14px;")
             self._scroll.setWidget(self._placeholder)
             self._canvas = None
             return

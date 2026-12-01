@@ -31,3 +31,19 @@ class AnalysisWorker(QThread):
             self.finished_ok.emit(res)
         except Exception as e:  # noqa: BLE001 - shown to the user
             self.failed.emit(f"{e}\n\n{traceback.format_exc()}")
+
+
+class FuncWorker(QThread):
+    """Runs ``fn()`` in a background thread."""
+    finished_ok = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, fn, parent=None):
+        super().__init__(parent)
+        self.fn = fn
+
+    def run(self):
+        try:
+            self.finished_ok.emit(self.fn())
+        except Exception:  # noqa: BLE001
+            self.failed.emit(traceback.format_exc())

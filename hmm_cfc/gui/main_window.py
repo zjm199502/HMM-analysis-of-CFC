@@ -6,7 +6,7 @@ from pathlib import Path
 import pandas as pd
 import time
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QSettings, Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox,
@@ -15,10 +15,10 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComb
                                QLineEdit, QListWidget, QMainWindow, QMessageBox, QProgressBar,
                                QPushButton, QScrollArea, QSpinBox, QSplitter, QTableWidget,
                                QTableWidgetItem, QTabWidget, QToolTip, QVBoxLayout, QWidget,
-                               QFrame, QSizePolicy)
+                               QFrame, QSizePolicy, QMenu)
 
-from .. import __version__, plots
-from ..io import load_groups, load_motion_index, random_groups
+from .. import embedding, plots, updater
+from ..io import load_animal_table, load_motion_index
 from ..model import ModelConfig
 from ..pipeline import AnalysisConfig, export_results
 from ..preprocess import PreprocessConfig, bin_motion
@@ -26,10 +26,12 @@ from ..project import PROJECT_SUFFIX, Project
 from ..protocol import Window, pool_windows, split_key, window_group_stats
 from ..metrics import summarize_comparison
 from . import style
+from .method_info import MethodDialog
 from .protocol_editor import ProtocolEditor
+from .update_dialog import CheckWorker, UpdateDialog, no_update_message
 from .video import VideoSyncWidget
 from .widgets import DataFrameView, FigurePanel
-from .worker import AnalysisWorker
+from .worker import AnalysisWorker, FuncWorker
 
 METRICS = [("时间占比", "occupancy_", "Fraction of time"),
            ("平均持续时长 (s)", "mean_dwell_s_", "Mean bout duration (s)"),
@@ -127,12 +129,14 @@ class MainWindow(QMainWindow):
 
         self.video = VideoSyncWidget()
         self.table_view = DataFrameView()
+        embw = self._build_embed_tab()
 
         self.tabs.addTab(self.protocol, "Protocol 与时间段")
         self.tabs.addTab(self.raster, "状态栅格图")
         self.tabs.addTab(self.emissions, "状态分布")
         self.tabs.addTab(gc, "组间比较")
         self.tabs.addTab(trw, "状态转换")
+        self.tabs.addTab(embw, "PCA / UMAP")
         self.tabs.addTab(self.video, "视频同步")
         self.tabs.addTab(self.table_view, "结果表")
         central = QWidget()
@@ -151,6 +155,51 @@ class MainWindow(QMainWindow):
         self.state_combo.currentIndexChanged.connect(self._draw_group)
         self.trans_window.currentIndexChanged.connect(self._draw_transitions)
         self.video.offset.valueChanged.connect(lambda _: self._set_dirty())
+
+    def _build_embed_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        row = QHBoxLayout()
+        self.embed_method = QComboBox()
+        self.embed_method.addItems(["PCA", "UMAP"])
+        self.embed_kind = QComboBox()
+        self.embed_kind.addItems(["时间点（按 HMM 状态着色）", "动物（按状态指标）"])
+        self.embed_window = QComboBox()
+        self.embed_window.setMinimumWidth(160)
+        self.embed_color = QComboBox()
+        self.embed_context = QDoubleSpinBox()
+        self.embed_context.setRange(1, 60)
+        self.embed_context.setValue(5)
+        self.embed_context.setSuffix(" s")
+        self.embed_context.setToolTip("每个时间点用前后共多少秒的运动量作为特征")
+        self.embed_btn = QPushButton("绘制")
+        self.embed_btn.setObjectName("primary")
+        self.embed_btn.clicked.connect(lambda: self._draw_embedding(force=True))
+        self.embed_window_label = QLabel("时间段：")
+        self.embed_color_label = QLabel("着色：")
+        self.embed_context_label = QLabel("上下文窗口：")
+        for wd in (QLabel("方法："), self.embed_method, QLabel("数据点："), self.embed_kind,
+                   self.embed_window_label, self.embed_window, self.embed_color_label,
+                   self.embed_color, self.embed_context_label, self.embed_context, self.embed_btn):
+            row.addWidget(wd)
+        row.addStretch()
+        lay.addLayout(row)
+        self.embed_info = QLabel("")
+        self.embed_info.setStyleSheet("color: #666;")
+        self.embed_info.setWordWrap(True)
+        lay.addWidget(self.embed_info)
+        self.embed_fig = FigurePanel("运行分析后，在这里查看 PCA / UMAP 降维图")
+        lay.addWidget(self.embed_fig, 1)
+        self._embed_cache: dict = {}
+        self._embed_last = None
+        self._embed_worker = None
+        self._embed_rows = None
+        self.embed_method.currentIndexChanged.connect(lambda _: self._draw_embedding())
+        self.embed_kind.currentIndexChanged.connect(lambda _: self._draw_embedding())
+        self.embed_window.currentIndexChanged.connect(lambda _: self._draw_embedding())
+        self.embed_context.valueChanged.connect(lambda _: self._draw_embedding())
+        self.embed_color.currentIndexChanged.connect(lambda _: self._refresh_embed_colors())
+        return w
 
     def _build_side_panel(self):
         panel = QWidget()
@@ -187,27 +236,30 @@ class MainWindow(QMainWindow):
         self.animal_table = QTableWidget(0, 2)
         self.animal_table.setHorizontalHeaderLabels(["动物（勾选 = 纳入分析）", "分组"])
         self.animal_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.animal_table.horizontalHeader().setContextMenuPolicy(Qt.CustomContextMenu)
+        self.animal_table.horizontalHeader().customContextMenuRequested.connect(self._column_menu)
+        self.animal_table.horizontalHeader().sectionDoubleClicked.connect(self.rename_column)
+        self.animal_table.horizontalHeader().setToolTip(
+            "右键列标题：添加 / 重命名 / 删除列，或把某列用作分组。双击自定义列标题可重命名。")
         self.animal_table.verticalHeader().setVisible(False)
         self.animal_table.setMinimumHeight(220)
         self.animal_table.itemChanged.connect(self._on_animal_item)
         v1.addWidget(self.animal_table)
         r = QHBoxLayout()
-        self.n_groups = QSpinBox()
-        self.n_groups.setRange(2, 6)
-        self.n_groups.setValue(2)
-        b_rand = QPushButton("随机分组")
-        b_rand.setToolTip("把纳入的动物随机分成 N 组（用于验证流程）")
-        b_rand.clicked.connect(self.random_split)
         b_gfile = QPushButton("导入分组表…")
-        b_gfile.setToolTip("两列表格：动物 ID，分组名")
+        b_gfile.setToolTip("表格：第 1 列动物 ID，第 2 列分组；更多带表头的列（如性别、年龄）"
+                           "会导入为自定义列")
         b_gfile.clicked.connect(self.import_groups_dialog)
-        b_gclear = QPushButton("清除")
+        b_col = QPushButton("＋ 添加列")
+        b_col.setToolTip("添加自定义列（如性别、年龄、批次），保存在项目文件中，"
+                         "可用作分组或在 PCA / UMAP 图中着色")
+        b_col.clicked.connect(lambda: self.add_column())
+        b_gclear = QPushButton("清除分组")
         b_gclear.clicked.connect(lambda: self._apply_groups({}))
-        r.addWidget(QLabel("N="))
-        r.addWidget(self.n_groups)
-        r.addWidget(b_rand)
         r.addWidget(b_gfile)
+        r.addWidget(b_col)
         r.addWidget(b_gclear)
+        r.addStretch()
         v1.addLayout(r)
         lay.addWidget(g1)
 
@@ -429,12 +481,82 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         act("退出", self.close, QKeySequence.Quit)
         h = self.menuBar().addMenu("帮助")
+        a = QAction("分类方法介绍…", self)
+        a.triggered.connect(self.show_method_info)
+        h.addAction(a)
+        h.addSeparator()
+        a = QAction("检查更新…", self)
+        a.triggered.connect(lambda: self.check_updates(silent=False))
+        h.addAction(a)
+        self.auto_update_action = QAction("启动时自动检查更新", self)
+        self.auto_update_action.setCheckable(True)
+        self.auto_update_action.setChecked(self.auto_update_enabled())
+        self.auto_update_action.toggled.connect(
+            lambda on: QSettings().setValue("update/auto_check", bool(on)))
+        h.addAction(self.auto_update_action)
+        self.revert_action = QAction("撤销补丁，恢复安装版本…", self)
+        self.revert_action.triggered.connect(self.revert_patch)
+        self.revert_action.setVisible(updater.version_text() != updater.base_version())
+        h.addAction(self.revert_action)
+        h.addSeparator()
         a = QAction("关于", self)
         a.triggered.connect(lambda: QMessageBox.about(  # icon comes from the app icon
             self, "关于 HMM-CFC",
-            f"HMM-CFC {__version__}\n条件恐惧 motion index 的隐马尔可夫模型分析。\n"
+            f"HMM-CFC {updater.version_text()}\n条件恐惧 motion index 的隐马尔可夫模型分析。\n"
             "https://github.com/zjm199502/HMM-analysis-of-CFC"))
         h.addAction(a)
+
+    # ================================================================ help / updates
+    def show_method_info(self):
+        MethodDialog(self).exec()
+
+    @staticmethod
+    def auto_update_enabled() -> bool:
+        v = QSettings().value("update/auto_check", True)
+        return v not in (False, "false", "0", 0)
+
+    def check_updates(self, silent: bool = True):
+        """Ask GitHub for a newer release in the background. ``silent``: automatic check at
+        start-up; errors (e.g. offline) are ignored and the dialog is shown only once per
+        new version (afterwards a button in the status bar)."""
+        if getattr(self, "_check_worker", None) is not None and self._check_worker.isRunning():
+            return
+        self._check_worker = CheckWorker(self)
+        self._check_worker.done.connect(lambda info: self._on_update_info(info, silent))
+        if not silent:
+            self.status.setText("正在检查更新…")
+            self._check_worker.failed.connect(lambda m: (
+                self.status.setText(""),
+                QMessageBox.warning(self, "检查更新", f"无法连接到更新服务器：\n{m}")))
+        self._check_worker.start()
+
+    def _on_update_info(self, info, silent):
+        if not silent:
+            self.status.setText("")
+        if not info.available:
+            if not silent:
+                no_update_message(self, info)
+            return
+        self._update_info = info
+        if not hasattr(self, "update_btn"):
+            self.update_btn = QPushButton()
+            self.update_btn.setObjectName("primary")
+            self.update_btn.clicked.connect(lambda: UpdateDialog(self._update_info, self).exec())
+            self.statusBar().addPermanentWidget(self.update_btn)
+        self.update_btn.setText(f"⬆ 新版本 v{info.latest} 可用")
+        self.update_btn.setVisible(True)
+        st = QSettings()
+        if not silent or st.value("update/notified_version", "") != info.latest:
+            st.setValue("update/notified_version", info.latest)
+            UpdateDialog(info, self).exec()
+
+    def revert_patch(self):
+        if QMessageBox.question(self, "恢复安装版本",
+                                f"删除已下载的更新补丁，下次启动时恢复为安装版本 {updater.base_version()}？"
+                                ) != QMessageBox.Yes:
+            return
+        updater.remove_patches()
+        QMessageBox.information(self, "恢复安装版本", "已删除补丁，重启软件后生效。")
 
     # ================================================================ state
     def _update_title(self):
@@ -515,6 +637,14 @@ class MainWindow(QMainWindow):
         t = self.animal_table
         t.blockSignals(True)
         t.setRowCount(0)
+        cols = self.project.custom_columns
+        t.setColumnCount(2 + len(cols))
+        t.setHorizontalHeaderLabels(["动物（勾选 = 纳入分析）" if not cols else "动物（勾选=纳入）",
+                                     "分组"] + list(cols))
+        hh = t.horizontalHeader()
+        hh.setSectionResizeMode(QHeaderView.Stretch)
+        if cols:
+            hh.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         if self.project.has_data:
             for a in self.project.animals:
                 r = t.rowCount()
@@ -524,6 +654,9 @@ class MainWindow(QMainWindow):
                 it.setCheckState(Qt.Checked if a in self.project.included else Qt.Unchecked)
                 t.setItem(r, 0, it)
                 t.setItem(r, 1, QTableWidgetItem(self.project.groups.get(a, "")))
+                info = self.project.animal_info.get(a, {})
+                for j, c in enumerate(cols):
+                    t.setItem(r, 2 + j, QTableWidgetItem(info.get(c, "")))
         t.blockSignals(False)
 
     def _read_animal_table(self):
@@ -537,7 +670,32 @@ class MainWindow(QMainWindow):
                 groups[a] = g
         return inc, groups
 
+    def _read_custom_columns(self) -> dict[str, dict[str, str]]:
+        """{animal: {column: value}} from the custom columns of the table."""
+        t = self.animal_table
+        cols = self.project.custom_columns
+        out = {}
+        for r in range(t.rowCount()):
+            a = t.item(r, 0).text()
+            d = {}
+            for j, c in enumerate(cols):
+                it = t.item(r, 2 + j)
+                v = it.text().strip() if it else ""
+                if v:
+                    d[c] = v
+            if d:
+                out[a] = d
+        # keep values of animals not in the current data (e.g. a removed day)
+        keep = {a: d for a, d in self.project.animal_info.items()
+                if a not in set(self.project.animals)}
+        return {**keep, **out}
+
     def _on_animal_item(self, item):
+        if item.column() >= 2:
+            self.project.animal_info = self._read_custom_columns()
+            self._set_dirty()
+            self._refresh_embed_colors()
+            return
         inc, groups = self._read_animal_table()
         if item.column() == 0:
             if inc != self.project.included:
@@ -556,26 +714,106 @@ class MainWindow(QMainWindow):
             self._refresh_results()
         self._set_dirty()
 
-    def random_split(self):
-        if not self.project.has_data:
+    # ----- custom columns
+    def add_column(self, name: str | None = None) -> str | None:
+        if name is None:
+            name, ok = QInputDialog.getText(self, "添加列", "列名（如 性别、年龄、批次）：")
+            if not ok:
+                return None
+        name = (name or "").strip()
+        if not name:
+            return None
+        if name in ("分组", "group") or name in self.project.custom_columns:
+            QMessageBox.information(self, "提示", f"已存在名为“{name}”的列。")
+            return None
+        self.project.custom_columns.append(name)
+        self._fill_animal_table()
+        self._set_dirty()
+        self._refresh_embed_colors()
+        return name
+
+    def _custom_index(self, section: int) -> int | None:
+        j = section - 2
+        return j if 0 <= j < len(self.project.custom_columns) else None
+
+    def rename_column(self, section: int):
+        j = self._custom_index(section)
+        if j is None:
             return
-        inc = self.project.included or self.project.animals
-        self._apply_groups(random_groups(inc, self.n_groups.value(), seed=self.seed.value()))
-        self.status.setText(f"已将 {len(inc)} 只动物随机分成 {self.n_groups.value()} 组"
-                            f"（随机种子 {self.seed.value()}）。")
+        old = self.project.custom_columns[j]
+        new, ok = QInputDialog.getText(self, "重命名列", "新列名：", text=old)
+        new = new.strip()
+        if not ok or not new or new == old:
+            return
+        if new in ("分组", "group") or new in self.project.custom_columns:
+            QMessageBox.information(self, "提示", f"已存在名为“{new}”的列。")
+            return
+        self.project.custom_columns[j] = new
+        for d in self.project.animal_info.values():
+            if old in d:
+                d[new] = d.pop(old)
+        self._fill_animal_table()
+        self._set_dirty()
+        self._refresh_embed_colors()
+
+    def remove_column(self, section: int):
+        j = self._custom_index(section)
+        if j is None:
+            return
+        name = self.project.custom_columns[j]
+        if QMessageBox.question(self, "删除列", f"删除列“{name}”及其中的内容？") != QMessageBox.Yes:
+            return
+        self.project.custom_columns.pop(j)
+        for d in self.project.animal_info.values():
+            d.pop(name, None)
+        self.project.animal_info = {a: d for a, d in self.project.animal_info.items() if d}
+        self._fill_animal_table()
+        self._set_dirty()
+        self._refresh_embed_colors()
+
+    def use_column_as_groups(self, section: int):
+        j = self._custom_index(section)
+        if j is None:
+            return
+        name = self.project.custom_columns[j]
+        if self.project.groups and QMessageBox.question(
+                self, "用作分组", f"用“{name}”列的内容替换当前分组？") != QMessageBox.Yes:
+            return
+        self._apply_groups(self.project.column_values(name))
+        self.status.setText(f"已按“{name}”分组。")
+
+    def _column_menu(self, pos):
+        section = self.animal_table.horizontalHeader().logicalIndexAt(pos)
+        menu = QMenu(self)
+        menu.addAction("＋ 添加列…", lambda: self.add_column())
+        if self._custom_index(section) is not None:
+            name = self.project.custom_columns[section - 2]
+            menu.addSeparator()
+            menu.addAction(f"重命名“{name}”…", lambda: self.rename_column(section))
+            menu.addAction(f"用“{name}”作为分组", lambda: self.use_column_as_groups(section))
+            menu.addAction(f"删除“{name}”", lambda: self.remove_column(section))
+        menu.exec(self.animal_table.horizontalHeader().mapToGlobal(pos))
 
     def import_groups_dialog(self):
         f, _ = QFileDialog.getOpenFileName(self, "导入分组表", "", "表格 (*.csv *.xlsx *.xls)")
         if not f:
             return
         try:
-            g = load_groups(f)
+            g, extra = load_animal_table(f)
         except Exception as e:  # noqa: BLE001
             QMessageBox.warning(self, "无法读取分组表", str(e))
             return
         known = set(self.project.animals)
         missing = [a for a in g if a not in known]
+        p = self.project
+        for col, vals in extra.items():
+            if col not in p.custom_columns and col not in ("分组", "group"):
+                p.custom_columns.append(col)
+            for a, v in vals.items():
+                if a in known:
+                    p.animal_info.setdefault(a, {})[col] = v
         self._apply_groups({a: v for a, v in g.items() if a in known})
+        self._refresh_embed_colors()
         if missing:
             QMessageBox.information(self, "提示", "以下动物 ID 在数据中找不到，已忽略：\n"
                                     + ", ".join(missing[:20]))
@@ -758,8 +996,11 @@ class MainWindow(QMainWindow):
     def _refresh_results(self):
         self._update_guidance()
         res = self.project.result
+        self._embed_cache = {}
+        self._embed_last = None
         if res is None:
-            for panel in (self.raster, self.emissions, self.group_fig, self.trans_fig):
+            for panel in (self.raster, self.emissions, self.group_fig, self.trans_fig,
+                          self.embed_fig):
                 panel.set_figure(None)
             self.group_table.set_frame(pd.DataFrame())
             self.table_view.set_frame(pd.DataFrame())
@@ -796,6 +1037,8 @@ class MainWindow(QMainWindow):
         self._draw_transitions()
         self.table_view.set_frame(res.window_metrics)
         self.video.set_data(res.binned, res, res.config.pre.fps)
+        self._fill_embed_combos()
+        self._draw_embedding()
 
     def _wm(self) -> pd.DataFrame:
         """Window metrics as shown: optionally pooled by window type."""
@@ -838,6 +1081,8 @@ class MainWindow(QMainWindow):
             self.trans_window.setCurrentText(cur)
         self.trans_window.blockSignals(False)
         self._draw_transitions()
+        if hasattr(self, "embed_window"):
+            self._fill_embed_combos()
 
     def _draw_transitions(self, *_):
         res = self.project.result
@@ -855,6 +1100,189 @@ class MainWindow(QMainWindow):
             sub.drop(columns=[c for c in ("session", "animal", "group", "window", "kind",
                                           "start_s", "end_s") if c in sub.columns]),
             res.groups or None, res.names))
+
+    # ================================================================ PCA / UMAP
+    def _fill_embed_combos(self):
+        res = self.project.result
+        wm = self._wm()
+        win_items = ["整段记录（每只动物一个点）"]
+        if not wm.empty:
+            win_items.append("所有时间段（每只动物每个时间段一个点）")
+            win_items += self._window_labels(wm)
+        col_items = ["分组"]
+        if res is not None and len(res.sessions) > 1:
+            col_items.append("实验日")
+        col_items.append("时间段")
+        col_items += list(self.project.custom_columns)
+        for combo, items in ((self.embed_window, win_items), (self.embed_color, col_items)):
+            cur = combo.currentText()
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItems(items)
+            if cur in items:
+                combo.setCurrentText(cur)
+            combo.blockSignals(False)
+        self._embed_controls()
+
+    def _embed_controls(self):
+        bins = self.embed_kind.currentIndex() == 0
+        for wd in (self.embed_window_label, self.embed_window, self.embed_color_label,
+                   self.embed_color):
+            wd.setVisible(not bins)
+        self.embed_context.setVisible(bins)
+        self.embed_context_label.setVisible(bins)
+        self.embed_btn.setText("计算 UMAP" if self.embed_method.currentText() == "UMAP" else "绘制")
+
+    def _embed_rows_table(self):
+        """(table, key column, times, window labels) for the animal view."""
+        res = self.project.result
+        i = self.embed_window.currentIndex()
+        if i <= 0:
+            m = res.metrics.drop(columns=["group"], errors="ignore")
+            return m, None, None, ["整段记录"] * len(m)
+        wm = self._wm()
+        if i == 1:
+            sub = wm.reset_index(drop=True)
+        else:
+            pairs = list(dict.fromkeys(zip(wm["session"], wm["window"])))
+            if i - 2 >= len(pairs):
+                return None, None, None, []
+            sess, w = pairs[i - 2]
+            sub = wm[(wm["session"] == sess) & (wm["window"] == w)].reset_index(drop=True)
+        wl = [f"{s} · {w}" if s else str(w) for s, w in zip(sub["session"], sub["window"])]
+        return sub, "key", sub["start_s"].to_numpy(dtype=float), wl
+
+    def _embed_labels(self, keys, window_labels) -> list[str]:
+        col = self.embed_color.currentText() or "分组"
+        p = self.project
+        out = []
+        for k, wl in zip(keys, window_labels):
+            sess, animal = split_key(k)
+            if col == "分组":
+                out.append(p.groups.get(animal, ""))
+            elif col == "实验日":
+                out.append(sess)
+            elif col == "时间段":
+                out.append(wl)
+            else:
+                out.append(p.animal_info.get(animal, {}).get(col, ""))
+        return out
+
+    def _embed_params(self):
+        bins = self.embed_kind.currentIndex() == 0
+        return (self.embed_method.currentText(), bins,
+                self.embed_context.value() if bins else self.embed_window.currentText(),
+                self.pool_check.isChecked())
+
+    def _draw_embedding(self, force: bool = False):
+        res = self.project.result
+        self._embed_controls()
+        if res is None:
+            return
+        params = self._embed_params()
+        method, bins = params[0], params[1]
+        if params in self._embed_cache:
+            self._show_embedding(self._embed_cache[params])
+            return
+        if method == "UMAP" and not force:
+            self.embed_fig.set_figure(None)
+            self.embed_info.setText("UMAP 需要几秒到几十秒（首次使用还需编译，约半分钟），"
+                                    "点击“计算 UMAP”开始。")
+            return
+        if method == "UMAP" and not embedding.umap_available():
+            QMessageBox.warning(self, "UMAP 不可用", "没有找到 umap-learn 组件，请使用 PCA，"
+                                "或重新安装最新版本。")
+            return
+        seed = self.seed.value()
+        if bins:
+            ctx = self.embed_context.value()
+            job = lambda: embedding.embed_bins(res, method, ctx, seed=seed)   # noqa: E731
+        else:
+            table, key_col, times, wl = self._embed_rows_table()
+            if table is None or len(table) < 3:
+                self.embed_info.setText("数据点太少（至少需要 3 个）。")
+                self.embed_fig.set_figure(None)
+                return
+            keys = [str(k) for k in (table[key_col] if key_col else table.index)]
+            self._embed_rows = (keys, wl)
+            labels = self._embed_labels(keys, wl)
+            job = lambda: embedding.embed_animals(table, labels, method, seed=seed,   # noqa: E731
+                                                  key_col=key_col, times=times)
+        if method == "PCA":
+            try:
+                emb = job()
+            except Exception as e:  # noqa: BLE001
+                self.embed_info.setText(f"无法计算：{e}")
+                self.embed_fig.set_figure(None)
+                return
+            self._embed_done(params, emb)
+            return
+        # UMAP in the background
+        self.embed_btn.setEnabled(False)
+        self.embed_info.setText("正在计算 UMAP…")
+        QApplication.setOverrideCursor(Qt.BusyCursor)
+        self._embed_worker = FuncWorker(job, self)
+        self._embed_worker.finished_ok.connect(lambda emb, pr=params: self._embed_done(pr, emb))
+        self._embed_worker.failed.connect(self._embed_failed)
+        self._embed_worker.finished.connect(self._embed_worker_end)
+        self._embed_worker.start()
+
+    def _embed_worker_end(self):
+        QApplication.restoreOverrideCursor()
+        self.embed_btn.setEnabled(True)
+
+    def _embed_failed(self, msg):
+        self.embed_info.setText("UMAP 计算失败。")
+        QMessageBox.warning(self, "UMAP 计算失败", msg[:2000])
+
+    def _embed_done(self, params, emb):
+        self._embed_cache[params] = emb
+        if params == self._embed_params():
+            self._show_embedding(emb)
+
+    def _refresh_embed_colors(self):
+        if self._embed_last is not None and self._embed_last.kind == "animals" and self._embed_rows:
+            keys, wl = self._embed_rows
+            if len(keys) == len(self._embed_last.keys):
+                self._show_embedding(embedding.relabel(self._embed_last, self._embed_labels(keys, wl)))
+        if hasattr(self, "embed_color") and self.project.result is not None:
+            cur = self.embed_color.currentText()
+            self._fill_embed_combos()
+            if self.embed_color.currentText() != cur:
+                self._refresh_embed_colors()
+
+    def _show_embedding(self, emb):
+        self._embed_last = emb
+        if emb.kind == "bins":
+            title = f"{emb.method}: time bins coloured by HMM state"
+            info = (f"每个点 = 一只动物的 1 个时间窗，特征为前后 {self.embed_context.value():g} 秒的运动量。"
+                    "颜色 = HMM 状态。点击点查看动物与时间，双击跳到视频。")
+        else:
+            col = self.embed_color.currentText() or "分组"
+            title = f"{emb.method}: animals by state metrics"
+            info = (f"每个点 = {'一只动物' if self.embed_window.currentIndex() <= 0 else '一只动物的一个时间段'}，"
+                    f"特征为各状态的时间占比、平均持续时长、稳定性和转换概率（标准化）。颜色 = {col}。")
+        if emb.method == "UMAP":
+            info += " UMAP 图中簇间距离和簇大小没有定量意义。"
+        self.embed_info.setText(info)
+        fig = plots.plot_embedding(emb, title, state_palette=emb.kind == "bins")
+        self.embed_fig.set_figure(fig, min_height=420)
+        fig.canvas.mpl_connect("pick_event", self._on_embed_pick)
+
+    def _on_embed_pick(self, ev):
+        art = ev.artist
+        keys = getattr(art, "hmm_keys", None)
+        if not keys or not len(ev.ind):
+            return
+        j = int(ev.ind[0])
+        key = keys[j]
+        t = float(art.hmm_times[j]) if len(art.hmm_times) > j else float("nan")
+        g = self.project.groups.get(split_key(key)[1], "")
+        text = f"{key}{f'（{g}）' if g else ''}" + (f"  t = {t:.0f} s" if t == t else "")
+        QToolTip.showText(QCursor.pos(), text)
+        self.status.setText(text)
+        if ev.mouseevent.dblclick:
+            self.show_in_video(key, t if t == t else 0.0)
 
     # ================================================================ linking
     def show_in_video(self, key: str, t: float):
@@ -940,6 +1368,8 @@ class MainWindow(QMainWindow):
     def _collect_project(self):
         p = self.project
         p.included, p.groups = self._read_animal_table() if p.has_data else ([], {})
+        if p.has_data:
+            p.animal_info = self._read_custom_columns()
         p.events = list(self.protocol.events)
         p.windows = list(self.protocol.windows)
         if p.result is None or self._needs_rerun:
