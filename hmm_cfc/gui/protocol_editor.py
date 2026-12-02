@@ -1,6 +1,7 @@
 """Protocol preview with drag-to-select analysis windows, per experiment day."""
 from __future__ import annotations
 
+import matplotlib
 import numpy as np
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.figure import Figure
@@ -9,7 +10,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout,
                                QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton,
-                               QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+                               QScrollArea, QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from ..protocol import Window, load_protocol, save_windows, template_windows
 
@@ -18,6 +19,11 @@ EVENT_COLORS = {"tone": "#F58518", "cs": "#F58518", "shock": "#E45756", "us": "#
 WINDOW_COLORS = ["#4C78A8", "#54A24B", "#B279A2", "#72B7B2", "#EECA3B", "#FF9DA6", "#9D755D"]
 KIND_COLORS = {"pre": "#4C78A8", "during": "#F58518", "post": "#54A24B"}
 ALL_DAYS = "（所有实验日）"
+# motion preview display modes
+VIEW_ROWS, VIEW_OVERLAY, VIEW_MEAN = "rows", "overlay", "mean"
+VIEW_LABELS = {VIEW_ROWS: "每只动物（分行）", VIEW_OVERLAY: "每只动物（叠加）",
+               VIEW_MEAN: "全体平均 ± IQR"}
+ROW_PX = 26                 # canvas height per animal in the row view
 
 
 def _event_color(ev: Window, i: int) -> str:
@@ -62,8 +68,9 @@ class TemplateDialog(QDialog):
 
 
 class ProtocolEditor(QWidget):
-    """Top: mean motion of all animals on the selected day with protocol events (upper strip)
-    and analysis windows (shaded). Drag on the plot to add a window; drag a window edge to
+    """Top: motion of every animal on the selected day (one row per animal by default; overlaid
+    traces or the group mean are optional) with protocol events (upper strip) and analysis
+    windows (shaded). Drag on the plot to add a window; drag a window edge to
     move it (it snaps to event edges). Bottom: editable tables."""
 
     windows_changed = Signal()
@@ -80,6 +87,14 @@ class ProtocolEditor(QWidget):
 
         self.day = QComboBox()
         self.day.setMinimumWidth(160)
+        self.view = QComboBox()
+        for k, v in VIEW_LABELS.items():
+            self.view.addItem(v, k)
+        self.view.setToolTip("运动曲线的显示方式：每只动物一行、所有动物叠加，或全体平均")
+        self.highlight = QComboBox()
+        self.highlight.setMinimumWidth(110)
+        self.highlight.setToolTip("叠加显示时高亮的动物（其余显示为灰色）")
+        self.hl_label = QLabel("高亮：")
         self.fig = Figure(figsize=(9, 3.2), layout="constrained", dpi=96)
         gs = self.fig.add_gridspec(2, 1, height_ratios=[1, 5], hspace=0.02)
         self.ax_ev = self.fig.add_subplot(gs[0])
@@ -99,6 +114,10 @@ class ProtocolEditor(QWidget):
         dayrow = QHBoxLayout()
         dayrow.addWidget(QLabel("实验日："))
         dayrow.addWidget(self.day)
+        dayrow.addWidget(QLabel("显示："))
+        dayrow.addWidget(self.view)
+        dayrow.addWidget(self.hl_label)
+        dayrow.addWidget(self.highlight)
         dayrow.addWidget(hint, 1)
 
         # events table
@@ -147,7 +166,11 @@ class ProtocolEditor(QWidget):
         tl.setContentsMargins(0, 0, 0, 0)
         tl.addLayout(dayrow)
         tl.addWidget(self.toolbar)
-        tl.addWidget(self.canvas, 1)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QScrollArea.NoFrame)
+        self.scroll.setWidget(self.canvas)
+        tl.addWidget(self.scroll, 1)
 
         split = QSplitter(Qt.Vertical)
         split.addWidget(top)
@@ -168,6 +191,8 @@ class ProtocolEditor(QWidget):
         b_loadw.clicked.connect(self.load_windows_dialog)
         self.win_table.itemChanged.connect(self._on_table_edit)
         self.day.currentIndexChanged.connect(lambda _: self._refresh_view())
+        self.view.currentIndexChanged.connect(lambda _: self.redraw())
+        self.highlight.currentIndexChanged.connect(lambda _: self.redraw())
         self.canvas.mpl_connect("motion_notify_event", self._on_motion)
         self.canvas.mpl_connect("button_press_event", self._on_press)
         self.canvas.mpl_connect("button_release_event", self._on_release)
@@ -453,6 +478,38 @@ class ProtocolEditor(QWidget):
         self.windows_changed.emit()
 
     # ------------------------------------------------------------- drawing
+    def view_mode(self) -> str:
+        return self.view.currentData() or VIEW_ROWS
+
+    def highlighted_animal(self) -> str:
+        """Animal highlighted in the overlay view ("" = all animals in colour)."""
+        return self.highlight.currentData() or ""
+
+    def set_highlight(self, name: str):
+        i = self.highlight.findData(name)
+        if i >= 0:
+            self.highlight.setCurrentIndex(i)
+
+    def _sync_highlight(self, names: list[str]):
+        """Keep the highlight list in step with the animals of the shown day."""
+        have = [self.highlight.itemData(i) for i in range(1, self.highlight.count())]
+        if have == names:
+            return
+        cur = self.highlighted_animal()
+        self.highlight.blockSignals(True)
+        self.highlight.clear()
+        self.highlight.addItem("（全部彩色）", "")
+        for nm in names:
+            self.highlight.addItem(nm, nm)
+        # default: the first animal, so many overlaid traces stay readable
+        self.set_highlight(cur if cur in names else (names[0] if names else ""))
+        self.highlight.blockSignals(False)
+
+    def set_view_mode(self, mode: str):
+        i = self.view.findData(mode)
+        if i >= 0:
+            self.view.setCurrentIndex(i)
+
     def redraw(self):
         ax, axe = self.ax, self.ax_ev
         ax.clear()
@@ -461,20 +518,69 @@ class ProtocolEditor(QWidget):
         b = self.binned.get(self.day.currentText()) if self.binned else None
         if b is None and self.binned:
             b = next(iter(self.binned.values()))
-        if b is not None:
+        mode = self.view_mode()
+        n = 0 if b is None else b.shape[1]
+        self._sync_highlight([] if b is None else [str(c) for c in b.columns])
+        self.hl_label.setVisible(mode == VIEW_OVERLAY)
+        self.highlight.setVisible(mode == VIEW_OVERLAY)
+        # the row view grows with the number of animals; the scroll area takes the rest
+        self.canvas.setMinimumHeight(max(260, 70 + ROW_PX * n) if mode == VIEW_ROWS else 260)
+        if b is not None and n:
             t = b.index.to_numpy()
             y = b.to_numpy(dtype=float)
-            m = np.nanmean(y, axis=1)
-            lo, hi = np.nanpercentile(y, 25, axis=1), np.nanpercentile(y, 75, axis=1)
-            ax.fill_between(t, lo, hi, color="#BBBBBB", alpha=0.6, lw=0, label="IQR",
-                            step="post")
-            ax.plot(t, m, color="black", lw=0.8, label=f"mean of {y.shape[1]} animals",
-                    drawstyle="steps-post")
-            ax.set_yscale("symlog", linthresh=10)
-            ax.legend(loc="upper right", frameon=False, fontsize=8)
+            names = [str(c) for c in b.columns]
+            if mode == VIEW_MEAN:
+                m = np.nanmean(y, axis=1)
+                lo, hi = np.nanpercentile(y, 25, axis=1), np.nanpercentile(y, 75, axis=1)
+                ax.fill_between(t, lo, hi, color="#BBBBBB", alpha=0.6, lw=0, label="IQR",
+                                step="post")
+                ax.plot(t, m, color="black", lw=0.8, label=f"mean of {n} animals",
+                        drawstyle="steps-post")
+                ax.set_yscale("symlog", linthresh=10)
+                ax.legend(loc="upper right", frameon=False, fontsize=8)
+                ax.set_ylabel("Motion index")
+            elif mode == VIEW_OVERLAY:
+                hl = self.highlighted_animal()
+                if hl in names:
+                    # everyone in grey, the selected animal on top in colour
+                    for i, name in enumerate(names):
+                        if name != hl:
+                            ax.plot(t, y[:, i], color="#C8C8C8", lw=0.6, alpha=0.7,
+                                    drawstyle="steps-post")
+                    j = names.index(hl)
+                    ax.plot(t, y[:, j], color="#E45756", lw=1.5, label=hl, zorder=5,
+                            drawstyle="steps-post")
+                    ax.legend(loc="upper right", frameon=False, fontsize=8)
+                else:
+                    cmap = matplotlib.colormaps["tab20" if n > 10 else "tab10"]
+                    for i, name in enumerate(names):
+                        ax.plot(t, y[:, i], color=cmap(i % cmap.N), lw=0.7, alpha=0.85,
+                                label=name, drawstyle="steps-post")
+                    ax.legend(loc="upper left", bbox_to_anchor=(1.0, 1.0), frameon=False,
+                              fontsize=7, ncol=1 if n <= 20 else 2)
+                ax.set_yscale("symlog", linthresh=10)
+                ax.set_ylabel("Motion index")
+            else:
+                # one row per animal (first animal on top); one log scale shared by all rows
+                # so the rows can be compared directly
+                z = np.log1p(np.clip(np.nan_to_num(y), 0, None))
+                top = float(z.max()) if z.size and z.max() > 0 else 1.0
+                z = z / top * 0.9
+                for i in range(n):
+                    base = n - 1 - i
+                    ax.fill_between(t, base, base + z[:, i], color="#4C78A8", alpha=0.35,
+                                    lw=0, step="post")
+                    ax.plot(t, base + z[:, i], color="#1F3A5F", lw=0.6,
+                            drawstyle="steps-post")
+                ax.set_yticks(np.arange(n)[::-1] + 0.3)
+                ax.set_yticklabels(names, fontsize=8 if n <= 24 else 6)
+                ax.tick_params(axis="y", length=0)
+                ax.set_ylim(-0.1, n + 0.25)
+                ax.set_ylabel(f"Motion index (log, one row per animal, n = {n})")
         else:
-            ax.text(0.5, 0.5, "载入 motion index 数据后，这里显示全体动物的平均运动曲线",
+            ax.text(0.5, 0.5, "载入 motion index 数据后，这里显示每只动物的运动曲线",
                     transform=ax.transAxes, ha="center", va="center", color="gray")
+            ax.set_ylabel("Motion index")
         vis = [w for w in self.windows if self._visible(w)]
         for i, w in enumerate(vis):
             c = KIND_COLORS.get(w.kind, WINDOW_COLORS[i % len(WINDOW_COLORS)])
@@ -495,7 +601,6 @@ class ProtocolEditor(QWidget):
         axe.tick_params(labelbottom=False)
         ax.set_xlim(t0, t1)
         ax.set_xlabel("Time (s)")
-        ax.set_ylabel("Motion index")
         for a in (ax, axe):
             a.spines[["top", "right"]].set_visible(False)
         self.canvas.draw_idle()

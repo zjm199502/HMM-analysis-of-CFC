@@ -41,6 +41,22 @@ def test_gui_end_to_end(app, tmp_path):
     w.restarts.setValue(2)
     w.import_data(str(f))
     assert w.animal_table.rowCount() == 6
+    # motion preview shows every animal by default (one row each); overlay + mean optional
+    pe = w.protocol
+    assert pe.view_mode() == "rows"
+    names = [t.get_text() for t in pe.ax.get_yticklabels()]
+    assert len(names) == 6 and names == list(w.project.animals)
+    pe.set_view_mode("overlay")
+    first = names[0]
+    assert pe.highlighted_animal() == first and pe.highlight.isVisibleTo(pe)
+    assert len(pe.ax.get_lines()) >= 6
+    assert [t.get_text() for t in pe.ax.get_legend().get_texts()] == [first]
+    pe.set_highlight("")
+    assert len(pe.ax.get_legend().get_texts()) == 6
+    pe.set_view_mode("mean")
+    assert not pe.highlight.isVisibleTo(pe)
+    assert "mean of 6" in pe.ax.get_legend().get_texts()[1].get_text()
+    pe.set_view_mode("rows")
     w.protocol.load_protocol_file(str(proto))
     assert len(w.protocol.events) == 2
     w.protocol._on_span(0, 60)       # simulate two mouse drags on the preview
