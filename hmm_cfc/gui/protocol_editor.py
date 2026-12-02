@@ -91,6 +91,10 @@ class ProtocolEditor(QWidget):
         for k, v in VIEW_LABELS.items():
             self.view.addItem(v, k)
         self.view.setToolTip("运动曲线的显示方式：每只动物一行、所有动物叠加，或全体平均")
+        self.highlight = QComboBox()
+        self.highlight.setMinimumWidth(110)
+        self.highlight.setToolTip("叠加显示时高亮的动物（其余显示为灰色）")
+        self.hl_label = QLabel("高亮：")
         self.fig = Figure(figsize=(9, 3.2), layout="constrained", dpi=96)
         gs = self.fig.add_gridspec(2, 1, height_ratios=[1, 5], hspace=0.02)
         self.ax_ev = self.fig.add_subplot(gs[0])
@@ -112,6 +116,8 @@ class ProtocolEditor(QWidget):
         dayrow.addWidget(self.day)
         dayrow.addWidget(QLabel("显示："))
         dayrow.addWidget(self.view)
+        dayrow.addWidget(self.hl_label)
+        dayrow.addWidget(self.highlight)
         dayrow.addWidget(hint, 1)
 
         # events table
@@ -186,6 +192,7 @@ class ProtocolEditor(QWidget):
         self.win_table.itemChanged.connect(self._on_table_edit)
         self.day.currentIndexChanged.connect(lambda _: self._refresh_view())
         self.view.currentIndexChanged.connect(lambda _: self.redraw())
+        self.highlight.currentIndexChanged.connect(lambda _: self.redraw())
         self.canvas.mpl_connect("motion_notify_event", self._on_motion)
         self.canvas.mpl_connect("button_press_event", self._on_press)
         self.canvas.mpl_connect("button_release_event", self._on_release)
@@ -474,6 +481,30 @@ class ProtocolEditor(QWidget):
     def view_mode(self) -> str:
         return self.view.currentData() or VIEW_ROWS
 
+    def highlighted_animal(self) -> str:
+        """Animal highlighted in the overlay view ("" = all animals in colour)."""
+        return self.highlight.currentData() or ""
+
+    def set_highlight(self, name: str):
+        i = self.highlight.findData(name)
+        if i >= 0:
+            self.highlight.setCurrentIndex(i)
+
+    def _sync_highlight(self, names: list[str]):
+        """Keep the highlight list in step with the animals of the shown day."""
+        have = [self.highlight.itemData(i) for i in range(1, self.highlight.count())]
+        if have == names:
+            return
+        cur = self.highlighted_animal()
+        self.highlight.blockSignals(True)
+        self.highlight.clear()
+        self.highlight.addItem("（全部彩色）", "")
+        for nm in names:
+            self.highlight.addItem(nm, nm)
+        # default: the first animal, so many overlaid traces stay readable
+        self.set_highlight(cur if cur in names else (names[0] if names else ""))
+        self.highlight.blockSignals(False)
+
     def set_view_mode(self, mode: str):
         i = self.view.findData(mode)
         if i >= 0:
@@ -489,6 +520,9 @@ class ProtocolEditor(QWidget):
             b = next(iter(self.binned.values()))
         mode = self.view_mode()
         n = 0 if b is None else b.shape[1]
+        self._sync_highlight([] if b is None else [str(c) for c in b.columns])
+        self.hl_label.setVisible(mode == VIEW_OVERLAY)
+        self.highlight.setVisible(mode == VIEW_OVERLAY)
         # the row view grows with the number of animals; the scroll area takes the rest
         self.canvas.setMinimumHeight(max(260, 70 + ROW_PX * n) if mode == VIEW_ROWS else 260)
         if b is not None and n:
@@ -506,13 +540,25 @@ class ProtocolEditor(QWidget):
                 ax.legend(loc="upper right", frameon=False, fontsize=8)
                 ax.set_ylabel("Motion index")
             elif mode == VIEW_OVERLAY:
-                cmap = matplotlib.colormaps["tab20" if n > 10 else "tab10"]
-                for i, name in enumerate(names):
-                    ax.plot(t, y[:, i], color=cmap(i % cmap.N), lw=0.7, alpha=0.85,
-                            label=name, drawstyle="steps-post")
+                hl = self.highlighted_animal()
+                if hl in names:
+                    # everyone in grey, the selected animal on top in colour
+                    for i, name in enumerate(names):
+                        if name != hl:
+                            ax.plot(t, y[:, i], color="#C8C8C8", lw=0.6, alpha=0.7,
+                                    drawstyle="steps-post")
+                    j = names.index(hl)
+                    ax.plot(t, y[:, j], color="#E45756", lw=1.5, label=hl, zorder=5,
+                            drawstyle="steps-post")
+                    ax.legend(loc="upper right", frameon=False, fontsize=8)
+                else:
+                    cmap = matplotlib.colormaps["tab20" if n > 10 else "tab10"]
+                    for i, name in enumerate(names):
+                        ax.plot(t, y[:, i], color=cmap(i % cmap.N), lw=0.7, alpha=0.85,
+                                label=name, drawstyle="steps-post")
+                    ax.legend(loc="upper left", bbox_to_anchor=(1.0, 1.0), frameon=False,
+                              fontsize=7, ncol=1 if n <= 20 else 2)
                 ax.set_yscale("symlog", linthresh=10)
-                ax.legend(loc="upper left", bbox_to_anchor=(1.0, 1.0), frameon=False,
-                          fontsize=7, ncol=1 if n <= 20 else 2)
                 ax.set_ylabel("Motion index")
             else:
                 # one row per animal (first animal on top); one log scale shared by all rows
